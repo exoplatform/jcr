@@ -73,7 +73,7 @@ public class TestAccessExoPrivilegeable extends BaseStandaloneTest
       // 1. set for me
       // 2. set for others
       // 3. remove for any
-      node.setPermission("exo", PermissionType.ALL);
+      node.setPermission(session.getUserID(), PermissionType.ALL);
       node.setPermission("john", new String[]{PermissionType.READ});
       node.removePermission("any");
       session.save();
