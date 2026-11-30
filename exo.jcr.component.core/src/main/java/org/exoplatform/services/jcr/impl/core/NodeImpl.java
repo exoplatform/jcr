@@ -406,7 +406,7 @@ public class NodeImpl extends ItemImpl implements ExtendedNode
       UnsupportedRepositoryOperationException, RepositoryException
    {
       if (!session.getAccessManager().hasPermission(getACL(),
-         new String[]{PermissionType.ADD_NODE, PermissionType.SET_PROPERTY}, session.getUserState().getIdentity()))
+         new String[]{PermissionType.ADD_NODE, PermissionType.SET_PROPERTY}, session.getUserState().getIdentity(), getInternalPath()))
       {
          throw new AccessDeniedException("Access denied: cancel merge operation " + getPath() + " for: "
             + session.getUserID() + " item owner " + getACL().getOwner());
@@ -455,7 +455,7 @@ public class NodeImpl extends ItemImpl implements ExtendedNode
       checkValid();
 
       if (!session.getAccessManager().hasPermission(getACL(),
-         new String[]{PermissionType.ADD_NODE, PermissionType.SET_PROPERTY}, session.getUserState().getIdentity()))
+         new String[]{PermissionType.ADD_NODE, PermissionType.SET_PROPERTY}, session.getUserState().getIdentity(), getInternalPath()))
       {
          throw new AccessDeniedException("Access denied: checkin operation " + getPath() + " for: "
             + session.getUserID() + " item owner " + getACL().getOwner());
@@ -520,7 +520,7 @@ public class NodeImpl extends ItemImpl implements ExtendedNode
       checkValid();
 
       if (!session.getAccessManager().hasPermission(getACL(), new String[]{PermissionType.SET_PROPERTY},
-         session.getUserState().getIdentity()))
+         session.getUserState().getIdentity(), getInternalPath()))
       {
          throw new AccessDeniedException("Access denied: checkout operation " + getPath() + " for: "
             + session.getUserID() + " item owner " + getACL().getOwner());
@@ -565,7 +565,7 @@ public class NodeImpl extends ItemImpl implements ExtendedNode
    {
       checkValid();
 
-      if (!session.getAccessManager().hasPermission(getACL(), actions, session.getUserState().getIdentity()))
+      if (!session.getAccessManager().hasPermission(getACL(), actions, session.getUserState().getIdentity(), getInternalPath()))
       {
          throw new AccessControlException("Permission denied " + getPath() + " : " + actions);
       }
@@ -694,7 +694,7 @@ public class NodeImpl extends ItemImpl implements ExtendedNode
       UnsupportedRepositoryOperationException, RepositoryException
    {
       if (!session.getAccessManager().hasPermission(getACL(),
-         new String[]{PermissionType.ADD_NODE, PermissionType.SET_PROPERTY}, session.getUserState().getIdentity()))
+         new String[]{PermissionType.ADD_NODE, PermissionType.SET_PROPERTY}, session.getUserState().getIdentity(), getInternalPath()))
       {
          throw new AccessDeniedException("Access denied: done merge operation " + getPath() + " for: "
             + session.getUserID() + " item owner " + getACL().getOwner());
@@ -1048,7 +1048,7 @@ public class NodeImpl extends ItemImpl implements ExtendedNode
             {
                NodeData child = childs.get(i);
                if (session.getAccessManager().hasPermission(child.getACL(), new String[]{PermissionType.READ},
-                  session.getUserState().getIdentity()))
+                  session.getUserState().getIdentity(), child.getQPath()))
                {
                   NodeImpl item = (NodeImpl)dataManager.readItem(child, nodeData(), true, false);
                   session.getActionHandler().postRead(item);
@@ -1138,7 +1138,7 @@ public class NodeImpl extends ItemImpl implements ExtendedNode
                NodeData child = childs.get(i);
                if (filter.accept(child)
                   && session.getAccessManager().hasPermission(child.getACL(), new String[]{PermissionType.READ},
-                     session.getUserState().getIdentity()))
+                     session.getUserState().getIdentity(), child.getQPath()))
                {
                   NodeImpl item = (NodeImpl)dataManager.readItem(child, nodeData(), true, false);
                   session.getActionHandler().postRead(item);
@@ -1228,7 +1228,7 @@ public class NodeImpl extends ItemImpl implements ExtendedNode
          List<PropertyData> childs = childPropertiesData();
 
          if (session.getAccessManager().hasPermission(nodeData().getACL(), new String[]{PermissionType.READ},
-            session.getUserState().getIdentity()))
+            session.getUserState().getIdentity(), nodeData().getQPath()))
          {
             if (childs.size() < session.getLazyReadThreshold())
             {
@@ -1282,7 +1282,7 @@ public class NodeImpl extends ItemImpl implements ExtendedNode
       try
       {
          if (session.getAccessManager().hasPermission(nodeData().getACL(), new String[]{PermissionType.READ},
-            session.getUserState().getIdentity()))
+            session.getUserState().getIdentity(), nodeData().getQPath()))
          {
 
             PropertyNamePatternFilter filter = new PropertyNamePatternFilter(namePattern, session);
@@ -1684,7 +1684,7 @@ public class NodeImpl extends ItemImpl implements ExtendedNode
       // session.checkPermission(getPath(), PermissionType.SET_PROPERTY) is not used because RepositoryException
       // is wrapped into AccessControlException
       if (!session.getAccessManager().hasPermission(getACL(), new String[]{PermissionType.SET_PROPERTY},
-         session.getUserState().getIdentity()))
+         session.getUserState().getIdentity(), getInternalPath()))
       {
          throw new AccessDeniedException("Access denied: lock operation " + getPath() + " for: " + session.getUserID()
             + " item owner " + getACL().getOwner());
@@ -1732,7 +1732,7 @@ public class NodeImpl extends ItemImpl implements ExtendedNode
       // session.checkPermission(getPath(), PermissionType.SET_PROPERTY) is not used because RepositoryException
       // is wrapped into AccessControlException
       if (!session.getAccessManager().hasPermission(getACL(), new String[]{PermissionType.SET_PROPERTY},
-         session.getUserState().getIdentity()))
+         session.getUserState().getIdentity(), getInternalPath()))
       {
          throw new AccessDeniedException("Access denied: lock operation " + getPath() + " for: " + session.getUserID()
             + " item owner " + getACL().getOwner());
@@ -1773,7 +1773,7 @@ public class NodeImpl extends ItemImpl implements ExtendedNode
       checkValid();
 
       if (!session.getAccessManager().hasPermission(getACL(),
-         new String[]{PermissionType.ADD_NODE, PermissionType.SET_PROPERTY}, session.getUserState().getIdentity()))
+         new String[]{PermissionType.ADD_NODE, PermissionType.SET_PROPERTY}, session.getUserState().getIdentity(), getInternalPath()))
       {
          throw new AccessDeniedException("Access denied: checkin operation " + getPath() + " for: "
             + session.getUserID() + " item owner " + getACL().getOwner());
@@ -2013,7 +2013,7 @@ public class NodeImpl extends ItemImpl implements ExtendedNode
       checkValid();
 
       if (!session.getAccessManager().hasPermission(getACL(),
-         new String[]{PermissionType.ADD_NODE, PermissionType.SET_PROPERTY}, session.getUserState().getIdentity()))
+         new String[]{PermissionType.ADD_NODE, PermissionType.SET_PROPERTY}, session.getUserState().getIdentity(), getInternalPath()))
       {
          throw new AccessDeniedException("Access denied: restore operation " + getPath() + " for: "
             + session.getUserID() + " item owner " + getACL().getOwner());
@@ -2069,7 +2069,7 @@ public class NodeImpl extends ItemImpl implements ExtendedNode
          checkValid();
 
          if (!session.getAccessManager().hasPermission(getACL(),
-            new String[]{PermissionType.ADD_NODE, PermissionType.SET_PROPERTY}, session.getUserState().getIdentity()))
+            new String[]{PermissionType.ADD_NODE, PermissionType.SET_PROPERTY}, session.getUserState().getIdentity(), getInternalPath()))
          {
             throw new AccessDeniedException("Access denied: checkin operation " + getPath() + " for: "
                + session.getUserID() + " item owner " + getACL().getOwner());
@@ -2456,7 +2456,7 @@ public class NodeImpl extends ItemImpl implements ExtendedNode
       // session.checkPermission(getPath(), PermissionType.SET_PROPERTY) is not used because RepositoryException
       // is wrapped into AccessControlException
       if (!session.getAccessManager().hasPermission(getACL(), new String[]{PermissionType.SET_PROPERTY},
-         session.getUserState().getIdentity()))
+         session.getUserState().getIdentity(), getInternalPath()))
       {
          throw new AccessDeniedException("Access denied: unlock operation " + getPath() + " for: "
             + session.getUserID() + " item owner " + getACL().getOwner());
@@ -3314,7 +3314,7 @@ public class NodeImpl extends ItemImpl implements ExtendedNode
          return (filter != null ? filter.accept(item) : true)
             && session.getAccessManager().hasPermission(
                item.isNode() ? ((NodeData)item).getACL() : nodeData().getACL(), new String[]{PermissionType.READ},
-               session.getUserState().getIdentity());
+               session.getUserState().getIdentity(), item.isNode() ? item.getQPath() : nodeData().getQPath());
       }
 
       public ItemImpl nextItem()

@@ -109,7 +109,7 @@ public class ItemDataRemoveVisitor extends ItemDataTraversingVisitor
    protected void validateAccessDenied(PropertyData property) throws RepositoryException
    {
       NodeData parent = (NodeData)dataManager.getItemData(property.getParentIdentifier());
-      if (!accessManager.hasPermission(parent.getACL(), PermissionType.READ, userState.getIdentity()))
+      if (!accessManager.hasPermission(parent.getACL(), PermissionType.READ, userState.getIdentity(), parent.getQPath()))
       {
          throw new AccessDeniedException("Access denied " + property.getQPath().getAsString() + " for "
             + userState.getIdentity().getUserId() + " (get item parent by id)");
@@ -153,7 +153,7 @@ public class ItemDataRemoveVisitor extends ItemDataTraversingVisitor
    protected void validateAccessDenied(NodeData node) throws RepositoryException
    {
 
-      if (!accessManager.hasPermission(node.getACL(), PermissionType.READ, userState.getIdentity()))
+      if (!accessManager.hasPermission(node.getACL(), PermissionType.READ, userState.getIdentity(), node.getQPath()))
       {
          throw new AccessDeniedException("Access denied " + node.getQPath().getAsString() + " for "
             + userState.getIdentity().getUserId() + " (get item by id)");
@@ -190,7 +190,7 @@ public class ItemDataRemoveVisitor extends ItemDataTraversingVisitor
          else
          {
             NodeData refParent = (NodeData)dataManager.getItemData(rpd.getParentIdentifier());
-            if (!accessManager.hasPermission(refParent.getACL(), PermissionType.READ, userState.getIdentity()))
+            if (!accessManager.hasPermission(refParent.getACL(), PermissionType.READ, userState.getIdentity(), refParent.getQPath()))
             {
                throw new AccessDeniedException("Access denied " + rpd.getQPath().getAsString() + " for "
                   + userState.getIdentity().getUserId() + " (get reference property parent by id)");
