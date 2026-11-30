@@ -690,7 +690,7 @@ public abstract class ItemImpl implements Item
                AccessControlList acl = refParent.getACL();
                AccessManager am = session.getAccessManager();
 
-               if (!am.hasPermission(acl, PermissionType.READ, session.getUserState().getIdentity()))
+               if (!am.hasPermission(acl, PermissionType.READ, session.getUserState().getIdentity(), refParent.getQPath()))
                {
                   throw new AccessDeniedException("Can not delete node " + refNode.getQPath() + " ("
                      + refNode.getIdentifier() + ")" + ". It is currently the target of a REFERENCE property and "
@@ -884,7 +884,7 @@ public abstract class ItemImpl implements Item
          ndata = parentData();
       }
 
-      return session.getAccessManager().hasPermission(ndata.getACL(), action, session.getUserState().getIdentity());
+      return session.getAccessManager().hasPermission(ndata.getACL(), action, session.getUserState().getIdentity(), ndata.getQPath());
    }
 
    /**

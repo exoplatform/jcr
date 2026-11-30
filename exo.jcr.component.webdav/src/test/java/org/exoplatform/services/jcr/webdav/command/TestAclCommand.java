@@ -286,6 +286,8 @@ public class TestAclCommand extends BaseStandaloneTest
       String[] initPermissions =
          new String[]{PermissionType.ADD_NODE, PermissionType.READ, PermissionType.SET_PROPERTY};
       defaultPermissions.put(USER_TWO, initPermissions);
+      // the list names root: outside a personal folder, owning the node gives no right
+      defaultPermissions.put(USER_ROOT, PermissionType.ALL);
       testNode.setPermissions(defaultPermissions);
       session.save();
 

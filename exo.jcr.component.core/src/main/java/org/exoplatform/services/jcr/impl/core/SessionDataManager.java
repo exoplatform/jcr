@@ -835,7 +835,7 @@ public class SessionDataManager implements ItemDataConsumer
          {
             // skip not permitted
             if (accessManager.hasPermission(parent.getACL(), new String[]{PermissionType.READ}, session.getUserState()
-               .getIdentity()))
+               .getIdentity(), parent.getQPath()))
             {
                PropertyImpl item = (PropertyImpl)readItem(data, parent, true, false);
 
@@ -1092,13 +1092,64 @@ public class SessionDataManager implements ItemDataConsumer
    }
 
    /**
+    * Return the node whose ACL applies to the location: the node at the path,
+    * or, when no node is there, its nearest existing ancestor. A session
+    * pending changes will be searched too. Item path will be traversed from the
+    * root node to a last existing item.
+    *
+    * @param path
+    *          - path of an ACL
+    * @return - the node at the path, or its nearest existing ancestor
+    * @throws RepositoryException
+    */
+   public NodeData getACLNodeData(QPath path) throws RepositoryException
+   {
+      NodeData parent = (NodeData)getItemData(Constants.ROOT_UUID);
+      if (path.equals(Constants.ROOT_PATH))
+      {
+         return parent;
+      }
+
+      QPathEntry[] relPathEntries = path.getRelPath(path.getDepth());
+      for (int i = 0; i < relPathEntries.length; i++)
+      {
+         ItemData item;
+         if (i == relPathEntries.length - 1)
+         {
+            item = getItemData(parent, relPathEntries[i], ItemType.NODE);
+         }
+         else
+         {
+            item = getItemData(parent, relPathEntries[i], ItemType.UNKNOWN);
+         }
+
+         if (item == null)
+         {
+            break;
+         }
+
+         if (item.isNode())
+         {
+            parent = (NodeData)item;
+         }
+         else if (i < relPathEntries.length - 1)
+         {
+            throw new IllegalPathException("Get ACL. Path can not contains a property as the intermediate element");
+         }
+      }
+      // the node at the path, or, when not found or a property, its parent
+      return parent;
+   }
+
+   /**
     * Return the ACL of the location. A session pending changes will be searched too. Item path will
     * be traversed from the root node to a last existing item.
-    * 
+    *
     * @param path
     *          - path of an ACL
     * @return - an item or its parent ancestor ACL
     * @throws RepositoryException
+    * @see #getACLNodeData(QPath)
     */
    public AccessControlList getACL(QPath path) throws RepositoryException
    {
@@ -1111,50 +1162,7 @@ public class SessionDataManager implements ItemDataConsumer
 
       try
       {
-         NodeData parent = (NodeData)getItemData(Constants.ROOT_UUID);
-         if (path.equals(Constants.ROOT_PATH))
-         {
-            return parent.getACL();
-         }
-
-         ItemData item = null;
-         QPathEntry[] relPathEntries = path.getRelPath(path.getDepth());
-         for (int i = 0; i < relPathEntries.length; i++)
-         {
-            if (i == relPathEntries.length - 1)
-            {
-               item = getItemData(parent, relPathEntries[i], ItemType.NODE);
-            }
-            else
-            {
-               item = getItemData(parent, relPathEntries[i], ItemType.UNKNOWN);
-            }
-
-            if (item == null)
-            {
-               break;
-            }
-
-            if (item.isNode())
-            {
-               parent = (NodeData)item;
-            }
-            else if (i < relPathEntries.length - 1)
-            {
-               throw new IllegalPathException("Get ACL. Path can not contains a property as the intermediate element");
-            }
-         }
-
-         if (item != null && item.isNode())
-         {
-            // node ACL
-            return ((NodeData)item).getACL();
-         }
-         else
-         {
-            // item not found or it's a property - return parent ACL
-            return parent.getACL();
-         }
+         return getACLNodeData(path).getACL();
       }
       finally
       {
@@ -1708,7 +1716,7 @@ public class SessionDataManager implements ItemDataConsumer
                if (changedItem.isAdded())
                {
                   if (!accessManager.hasPermission(parent.getACL(), new String[]{PermissionType.ADD_NODE}, session
-                     .getUserState().getIdentity()))
+                     .getUserState().getIdentity(), parent.getQPath()))
                   {
                      throw new AccessDeniedException("Access denied: ADD_NODE "
                         + changedItem.getData().getQPath().getAsString() + " for: " + session.getUserID()
@@ -1720,7 +1728,7 @@ public class SessionDataManager implements ItemDataConsumer
             {
                // add or update property
                if (!accessManager.hasPermission(parent.getACL(), new String[]{PermissionType.SET_PROPERTY}, session
-                  .getUserState().getIdentity()))
+                  .getUserState().getIdentity(), parent.getQPath()))
                {
                   throw new AccessDeniedException("Access denied: SET_PROPERTY "
                      + changedItem.getData().getQPath().getAsString() + " for: " + session.getUserID() + " item owner "
@@ -1749,7 +1757,7 @@ public class SessionDataManager implements ItemDataConsumer
       }
 
       if (!accessManager.hasPermission(nodeData.getACL(), new String[]{PermissionType.REMOVE}, session.getUserState()
-         .getIdentity()))
+         .getIdentity(), nodeData.getQPath()))
       {
          throw new AccessDeniedException("Access denied: REMOVE " + changedItem.getData().getQPath().getAsString()
             + " for: " + session.getUserID() + " item owner " + nodeData.getACL().getOwner());
@@ -1759,7 +1767,7 @@ public class SessionDataManager implements ItemDataConsumer
    private void validateAddNodePermission(ItemState changedItem) throws AccessDeniedException
    {
       if (!accessManager.hasPermission(((NodeData)changedItem.getData()).getACL(),
-         new String[]{PermissionType.ADD_NODE}, session.getUserState().getIdentity()))
+         new String[]{PermissionType.ADD_NODE}, session.getUserState().getIdentity(), changedItem.getData().getQPath()))
       {
          throw new AccessDeniedException("Access denied: ADD_NODE" + changedItem.getData().getQPath().getAsString()
             + " for: " + session.getUserID() + " item owner " + ((NodeData)changedItem.getData()).getACL().getOwner());
@@ -1769,7 +1777,7 @@ public class SessionDataManager implements ItemDataConsumer
    private void validateMixinChangedPermission(ItemState changedItem) throws AccessDeniedException
    {
       if (!accessManager.hasPermission(((NodeData)changedItem.getData()).getACL(),
-         new String[]{PermissionType.SET_PROPERTY}, session.getUserState().getIdentity()))
+         new String[]{PermissionType.SET_PROPERTY}, session.getUserState().getIdentity(), changedItem.getData().getQPath()))
       {
          throw new AccessDeniedException("Access denied: SET_PROPERTY"
             + changedItem.getData().getQPath().getAsString() + " for: " + session.getUserID() + " item owner "

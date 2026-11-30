@@ -20,7 +20,6 @@ package org.exoplatform.services.jcr.impl.core;
 
 import org.exoplatform.commons.utils.PropertyManager;
 import org.exoplatform.container.ExoContainer;
-import org.exoplatform.services.jcr.access.AccessControlList;
 import org.exoplatform.services.jcr.access.AccessManager;
 import org.exoplatform.services.jcr.access.PermissionType;
 import org.exoplatform.services.jcr.config.WorkspaceEntry;
@@ -304,8 +303,9 @@ public class SessionImpl implements ExtendedSession, NamespaceAccessor
       try
       {
          JCRPath jcrPath = locationFactory.parseAbsPath(absPath);
-         AccessControlList acl = dataManager.getACL(jcrPath.getInternalPath());
-         if (!accessManager.hasPermission(acl, actions, getUserState().getIdentity()))
+         // the node at the path, or its nearest existing ancestor
+         NodeData aclNode = dataManager.getACLNodeData(jcrPath.getInternalPath());
+         if (!accessManager.hasPermission(aclNode.getACL(), actions, getUserState().getIdentity(), aclNode.getQPath()))
          {
             throw new AccessControlException("Permission denied " + absPath + " : " + actions);
          }

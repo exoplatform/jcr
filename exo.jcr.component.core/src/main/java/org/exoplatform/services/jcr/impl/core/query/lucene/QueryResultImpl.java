@@ -436,7 +436,7 @@ public abstract class QueryResultImpl implements QueryResult
                NodeData nodeData = (NodeData)itemMgr.getItemData(nodes[i].getNodeId());
                if (nodeData == null
                   || !accessMgr.hasPermission(nodeData.getACL(), PermissionType.READ, session.getUserState()
-                     .getIdentity()))
+                     .getIdentity(), nodeData.getQPath()))
                {
                   return false;
                }

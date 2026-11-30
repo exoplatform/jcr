@@ -74,6 +74,8 @@ public class TestLockPermissions extends JcrAPIBaseTest
       // change permission
       HashMap<String, String[]> perm = new HashMap<String, String[]>();
       perm.put("john", new String[]{PermissionType.READ});
+      // the list names root: outside a personal folder, owning the node gives no right
+      perm.put("root", PermissionType.ALL);
       nodeToLockSession1.setPermissions(perm);
       session1.save();
 
@@ -133,6 +135,8 @@ public class TestLockPermissions extends JcrAPIBaseTest
       // change permission
       HashMap<String, String[]> perm = new HashMap<String, String[]>();
       perm.put("john", new String[]{PermissionType.READ});
+      // the list names root: outside a personal folder, owning the node gives no right
+      perm.put("root", PermissionType.ALL);
       nodeToLockSession1.setPermissions(perm);
       session1.save();
 
@@ -192,6 +196,8 @@ public class TestLockPermissions extends JcrAPIBaseTest
       // change permission
       HashMap<String, String[]> perm = new HashMap<String, String[]>();
       perm.put("john", new String[]{PermissionType.READ});
+      // the list names root: outside a personal folder, owning the node gives no right
+      perm.put("root", PermissionType.ALL);
       nodeToLockSession1.setPermissions(perm);
       session1.save();
 
