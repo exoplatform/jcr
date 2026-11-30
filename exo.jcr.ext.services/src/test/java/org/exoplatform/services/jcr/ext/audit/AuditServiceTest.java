@@ -400,14 +400,16 @@ public class AuditServiceTest extends BaseStandaloneTest
 
       }
 
+      // the history names its creator in no entry: outside a personal folder, owning it gives no right
       try
       {
          service.removeHistory(node1);
          exo1Session.save();
+         fail();
       }
       catch (AccessDeniedException e)
       {
-         fail();
+         exo1Session.refresh(false);
       }
 
       // admin

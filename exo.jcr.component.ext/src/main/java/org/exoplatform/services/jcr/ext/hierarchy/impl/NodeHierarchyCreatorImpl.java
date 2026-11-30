@@ -38,6 +38,7 @@ import org.exoplatform.services.jcr.ext.hierarchy.NodeHierarchyCreator;
 import org.exoplatform.services.jcr.ext.hierarchy.impl.HierarchyConfig.JcrLink;
 import org.exoplatform.services.jcr.ext.hierarchy.impl.HierarchyConfig.JcrPath;
 import org.exoplatform.services.jcr.impl.core.NodeImpl;
+import org.exoplatform.services.jcr.impl.core.SessionImpl;
 import org.exoplatform.services.log.ExoLogger;
 import org.exoplatform.services.log.Log;
 
@@ -134,6 +135,7 @@ public class NodeHierarchyCreatorImpl implements NodeHierarchyCreator, Startable
             LOG.error("An error occurs while upgrading JCR structure", e);
          }
       }
+      checkUsersHomeOfAccessManager();
    }
 
    /**
@@ -487,6 +489,79 @@ public class NodeHierarchyCreatorImpl implements NodeHierarchyCreator, Startable
       {
          session.logout();
       }
+   }
+
+   /**
+    * Logs a warning when the path of the users' home or the old-user-distribution
+    * flag this component builds homes with differ from those of the access manager
+    * of its default workspace. A customised readable or none data distribution type
+    * is not compared.
+    *
+    * @param log
+    *          logger the warning is written to
+    * @param usersPath
+    *          path of the users' home this component builds homes under
+    * @param oldDistribution
+    *          whether this component builds homes with the old distribution
+    * @param accessManager
+    *          access manager of the workspace the homes are built in
+    * @return whether a warning was logged
+    */
+   static boolean warnOnUsersHomeMismatch(Log log, String usersPath, boolean oldDistribution,
+                                          AccessManager accessManager)
+   {
+      if (Objects.equals(withoutTrailingSlash(usersPath), withoutTrailingSlash(accessManager.getUsersHome()))
+         && oldDistribution == accessManager.isOldUserDistribution())
+      {
+         return false;
+      }
+      log.warn("Users' homes are built under '{}' with old-user-distribution={}, while the access manager of their"
+         + " workspace gives a user ownership only in a home under '{}' with old-user-distribution={}: set the"
+         + " parameters '{}' and '{}' of its access-manager element to the same values, or users lose the rights"
+         + " they hold on their own documents", usersPath, oldDistribution, accessManager.getUsersHome(),
+         accessManager.isOldUserDistribution(), AccessManager.USERS_HOME_PARAMETER,
+         AccessManager.OLD_USER_DISTRIBUTION_PARAMETER);
+      return true;
+   }
+
+   private void checkUsersHomeOfAccessManager()
+   {
+      String usersPath = getJcrPath(USERS_PATH);
+      if (usersPath == null)
+      {
+         return;
+      }
+      Session session = null;
+      try
+      {
+         ManageableRepository repository = jcrService_.getCurrentRepository();
+         session = repository.getSystemSession(repository.getConfiguration().getDefaultWorkspaceName());
+         warnOnUsersHomeMismatch(usersHomeLog(), usersPath, oldDistribution, ((SessionImpl)session).getAccessManager());
+      }
+      catch (RepositoryException e)
+      {
+         LOG.warn("Can't compare the users' home with the one of the access manager of the default workspace", e);
+      }
+      finally
+      {
+         if (session != null)
+         {
+            session.logout();
+         }
+      }
+   }
+
+   /**
+    * @return the logger the users' home check at start writes to
+    */
+   Log usersHomeLog()
+   {
+      return LOG;
+   }
+
+   private static String withoutTrailingSlash(String path)
+   {
+      return path != null && path.length() > 1 && path.endsWith("/") ? path.substring(0, path.length() - 1) : path;
    }
 
    private Node getRootOfUsersNodes(Session session) throws PathNotFoundException, RepositoryException

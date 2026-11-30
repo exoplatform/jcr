@@ -489,7 +489,14 @@ public class TestPropFind extends BaseStandaloneTest
    public void testPropfindPropOwnerAndAclOnNode() throws Exception
    {
 
-      NodeImpl testNode = (NodeImpl)root.addNode("test_acl_property", "nt:folder");
+      // in root's own personal folder, where the node's owner keeps every right while the list names only john
+      Node parent = session.getRootNode();
+      for (String name : session.getAccessManager().getPersonalFolderPath(session.getUserID()).substring(1).split("/"))
+      {
+         parent = parent.hasNode(name) ? parent.getNode(name) : parent.addNode(name);
+      }
+      parent = parent.addNode("propfind" + System.nanoTime());
+      NodeImpl testNode = (NodeImpl)parent.addNode("test_acl_property", "nt:folder");
       testNode.addMixin("exo:owneable");
       testNode.addMixin("exo:privilegeable");
       session.save();

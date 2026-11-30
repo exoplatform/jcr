@@ -25,12 +25,16 @@ import org.exoplatform.services.jcr.access.AccessManager;
 import org.exoplatform.services.jcr.access.PermissionType;
 import org.exoplatform.services.jcr.core.CredentialsImpl;
 import org.exoplatform.services.jcr.core.ExtendedNode;
+import org.exoplatform.services.jcr.core.nodetype.ExtendedNodeTypeManager;
+import org.exoplatform.services.jcr.core.nodetype.NodeTypeDataManager;
 import org.exoplatform.services.jcr.impl.core.NodeImpl;
 import org.exoplatform.services.jcr.impl.core.SessionImpl;
 import org.exoplatform.services.security.Identity;
 import org.exoplatform.services.security.IdentityConstants;
 
+import java.io.ByteArrayInputStream;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.security.AccessControlException;
 import java.util.HashMap;
 import java.util.List;
@@ -39,10 +43,15 @@ import java.util.Map;
 import javax.jcr.AccessDeniedException;
 import javax.jcr.ImportUUIDBehavior;
 import javax.jcr.Node;
+import javax.jcr.NodeIterator;
 import javax.jcr.PathNotFoundException;
 import javax.jcr.Property;
+import javax.jcr.PropertyIterator;
+import javax.jcr.ReferentialIntegrityException;
 import javax.jcr.RepositoryException;
 import javax.jcr.Session;
+import javax.jcr.query.Query;
+import javax.jcr.version.Version;
 
 /**
  * Created by The eXo Platform SAS.<br>
@@ -56,21 +65,25 @@ import javax.jcr.Session;
 public class TestAccess extends BaseStandaloneTest
 {
 
+   /** john's own personal folder, in the readable form of the default access manager. */
+   private static final String JOHN_PERSONAL_FOLDER = "/Users/j___/jo___/joh___/john";
+
+   /** A space's drive. */
+   private static final String SPACE_DRIVE = "/Groups/spaces/team/Documents";
+
    private ExtendedNode accessTestRoot;
+
+   /** Path of accessTestRoot, relative to the root node. */
+   private String accessTestRootPath;
 
    @Override
    public void setUp() throws Exception
    {
       super.setUp();
-      if (!session.getRootNode().hasNode("accessTestRoot"))
-      {
-         accessTestRoot = (ExtendedNode)session.getRootNode().addNode("accessTestRoot");
-         session.save();
-      }
-      else
-      {
-         accessTestRoot = (ExtendedNode)session.getRootNode().getNode("accessTestRoot");
-      }
+      // in the administrator's own personal folder, where the owner of a node has every right
+      accessTestRootPath =
+         session.getAccessManager().getPersonalFolderPath(session.getUserID()).substring(1) + "/accessTestRoot";
+      accessTestRoot = (ExtendedNode)getOrCreatePath("/" + accessTestRootPath);
    }
 
    @Override
@@ -201,7 +214,7 @@ public class TestAccess extends BaseStandaloneTest
 
       // get node in new session
       NodeImpl testNode =
-         (NodeImpl)repository.getSystemSession().getRootNode().getNode("accessTestRoot/testIfPermissionSaved");
+         (NodeImpl)repository.getSystemSession().getRootNode().getNode(accessTestRootPath + "/testIfPermissionSaved");
 
       if (log.isDebugEnabled())
       {
@@ -213,7 +226,7 @@ public class TestAccess extends BaseStandaloneTest
          log.debug("TEST PERM >>> " + testNode.getACL().dump());
       }
 
-      showPermissions("accessTestRoot/testIfPermissionSaved");
+      showPermissions(accessTestRootPath + "/testIfPermissionSaved");
 
       AccessControlList acl = testNode.getACL();
 
@@ -282,10 +295,10 @@ public class TestAccess extends BaseStandaloneTest
       // ADD_NODE and READ permissions for john
       // check permission for john - ADD_NODE and READ allowed
       Session session1 = repository.login(new CredentialsImpl("john", "exo".toCharArray()));
-      session1.checkPermission("/accessTestRoot/testSessionCheckPermission", PermissionType.READ);
+      session1.checkPermission("/" + accessTestRootPath + "/testSessionCheckPermission", PermissionType.READ);
       try
       {
-         session1.checkPermission("/accessTestRoot/testSessionCheckPermission", PermissionType.SET_PROPERTY);
+         session1.checkPermission("/" + accessTestRootPath + "/testSessionCheckPermission", PermissionType.SET_PROPERTY);
          fail("AccessControlException should have been thrown ");
       }
       catch (AccessControlException e)
@@ -296,7 +309,7 @@ public class TestAccess extends BaseStandaloneTest
       Session session2 = repository.login(new CredentialsImpl("mary", "exo".toCharArray()));
       try
       {
-         session2.checkPermission("/accessTestRoot/testSessionCheckPermission", PermissionType.READ);
+         session2.checkPermission("/" + accessTestRootPath + "/testSessionCheckPermission", PermissionType.READ);
          fail("AccessControlException should have been thrown ");
       }
       catch (AccessControlException e)
@@ -329,32 +342,32 @@ public class TestAccess extends BaseStandaloneTest
 
       // check permission for john - READ allowed
       Session session1 = repository.login(new CredentialsImpl("john", "exo".toCharArray()));
-      session1.getItem("/accessTestRoot/testRead");
-      session1.getItem("/accessTestRoot/testRead/jcr:primaryType");
-      session1.getItem("/accessTestRoot/testRead/node1");
+      session1.getItem("/" + accessTestRootPath + "/testRead");
+      session1.getItem("/" + accessTestRootPath + "/testRead/jcr:primaryType");
+      session1.getItem("/" + accessTestRootPath + "/testRead/node1");
       // primartType, mixinTypes, permissions, owner
-      assertEquals(4, ((Node)session1.getItem("/accessTestRoot/testRead")).getProperties().getSize());
+      assertEquals(4, ((Node)session1.getItem("/" + accessTestRootPath + "/testRead")).getProperties().getSize());
 
-      Node n1 = (Node)session1.getItem("/accessTestRoot");
+      Node n1 = (Node)session1.getItem("/" + accessTestRootPath);
       assertEquals(1, n1.getNodes().getSize());
 
       // check permission for exo2 - nothing allowed
       Session session2 = repository.login(new CredentialsImpl("mary", "exo".toCharArray()));
       try
       {
-         session2.getItem("/accessTestRoot/testRead");
+         session2.getItem("/" + accessTestRootPath + "/testRead");
          fail("AccessDeniedException should have been thrown ");
       }
       catch (AccessDeniedException e)
       {
       }
-      Node n2 = (Node)session2.getItem("/accessTestRoot");
+      Node n2 = (Node)session2.getItem("/" + accessTestRootPath);
       assertEquals(0, n2.getNodes().getSize());
 
       // ... test inheritanse
       try
       {
-         session2.getItem("/accessTestRoot/testRead/node1");
+         session2.getItem("/" + accessTestRootPath + "/testRead/node1");
          fail("AccessDeniedException should have been thrown ");
       }
       catch (AccessDeniedException e)
@@ -393,7 +406,7 @@ public class TestAccess extends BaseStandaloneTest
 
       Session session1 = repository.login(new CredentialsImpl("mary", "exo".toCharArray()));
 
-      session1.getRootNode().getNode("accessTestRoot/testAddNode").addNode("illegal");
+      session1.getRootNode().getNode(accessTestRootPath + "/testAddNode").addNode("illegal");
 
       try
       {
@@ -406,10 +419,10 @@ public class TestAccess extends BaseStandaloneTest
       }
 
       session1 = repository.login(new CredentialsImpl("john", "exo".toCharArray()));
-      session1.getRootNode().getNode("accessTestRoot/testAddNode").addNode("legal");
+      session1.getRootNode().getNode(accessTestRootPath + "/testAddNode").addNode("legal");
       session1.save();
 
-      NodeImpl addNode = (NodeImpl)session1.getRootNode().getNode("accessTestRoot/testAddNode");
+      NodeImpl addNode = (NodeImpl)session1.getRootNode().getNode(accessTestRootPath + "/testAddNode");
       addNode.setProperty("illegal", "test");
       try
       {
@@ -441,29 +454,29 @@ public class TestAccess extends BaseStandaloneTest
       // READ permissions for exo2
 
       assertEquals(credentials.getUserID(), ((ExtendedNode)session.getRootNode().getNode(
-         "accessTestRoot/testModifyAndReadNode")).getACL().getOwner());
-      session.getRootNode().getNode("accessTestRoot/testModifyAndReadNode").addNode("ownersNode");
+         accessTestRootPath + "/testModifyAndReadNode")).getACL().getOwner());
+      session.getRootNode().getNode(accessTestRootPath + "/testModifyAndReadNode").addNode("ownersNode");
       session.save();
 
       Session session1 = repository.login(new CredentialsImpl("john", "exo".toCharArray()));
 
       session1 = repository.login(new CredentialsImpl("john", "exo".toCharArray()));
-      session1.getRootNode().getNode("accessTestRoot/testModifyAndReadNode").setProperty("legal", "test");
-      session1.getRootNode().getNode("accessTestRoot/testModifyAndReadNode").setProperty("illegal", "test");
+      session1.getRootNode().getNode(accessTestRootPath + "/testModifyAndReadNode").setProperty("legal", "test");
+      session1.getRootNode().getNode(accessTestRootPath + "/testModifyAndReadNode").setProperty("illegal", "test");
       session1.save();
 
       // session.getItem("/accessTestRoot/testModifyAndReadNode/legal");
 
-      session1.getRootNode().getProperty("accessTestRoot/testModifyAndReadNode/legal").remove();
+      session1.getRootNode().getProperty(accessTestRootPath + "/testModifyAndReadNode/legal").remove();
       session1.save();
 
       // john
-      session1.getRootNode().getNode("accessTestRoot/testModifyAndReadNode").getProperty("illegal");
-      assertEquals(1, session1.getRootNode().getNode("accessTestRoot/testModifyAndReadNode").getProperties("illegal")
+      session1.getRootNode().getNode(accessTestRootPath + "/testModifyAndReadNode").getProperty("illegal");
+      assertEquals(1, session1.getRootNode().getNode(accessTestRootPath + "/testModifyAndReadNode").getProperties("illegal")
          .getSize());
 
       Session session2 = repository.login(new CredentialsImpl("mary", "exo".toCharArray()));
-      session2.getRootNode().getNode("accessTestRoot/testModifyAndReadNode").getProperty("illegal").remove();
+      session2.getRootNode().getNode(accessTestRootPath + "/testModifyAndReadNode").getProperty("illegal").remove();
 
       try
       {
@@ -477,7 +490,7 @@ public class TestAccess extends BaseStandaloneTest
          session1.save();
       }
 
-      session2.getRootNode().getNode("accessTestRoot/testModifyAndReadNode").setProperty("illegal2", "test");
+      session2.getRootNode().getNode(accessTestRootPath + "/testModifyAndReadNode").setProperty("illegal2", "test");
       try
       {
          session2.save();
@@ -510,20 +523,20 @@ public class TestAccess extends BaseStandaloneTest
       Session session1 = repository.login(new CredentialsImpl("john", "exo".toCharArray()));
       Session session2 = repository.login(new CredentialsImpl("mary", "exo".toCharArray()));
 
-      session1.checkPermission("/accessTestRoot/testCheckAndCleanPermissions", PermissionType.ADD_NODE);
+      session1.checkPermission("/" + accessTestRootPath + "/testCheckAndCleanPermissions", PermissionType.ADD_NODE);
 
       try
       {
-         session2.checkPermission("/accessTestRoot/testCheckAndCleanPermissions", PermissionType.ADD_NODE);
+         session2.checkPermission("/" + accessTestRootPath + "/testCheckAndCleanPermissions", PermissionType.ADD_NODE);
          fail("AccessControlException should have been thrown ");
       }
       catch (AccessControlException e)
       {
       }
-      session2.checkPermission("/accessTestRoot/testCheckAndCleanPermissions", PermissionType.READ);
+      session2.checkPermission("/" + accessTestRootPath + "/testCheckAndCleanPermissions", PermissionType.READ);
 
       // try to re set permissions
-      ExtendedNode node2 = (ExtendedNode)session2.getRootNode().getNode("accessTestRoot/testCheckAndCleanPermissions");
+      ExtendedNode node2 = (ExtendedNode)session2.getRootNode().getNode(accessTestRootPath + "/testCheckAndCleanPermissions");
 
       try
       {
@@ -554,7 +567,7 @@ public class TestAccess extends BaseStandaloneTest
          session2.refresh(false);
       }
 
-      ExtendedNode node1 = (ExtendedNode)session1.getRootNode().getNode("accessTestRoot/testCheckAndCleanPermissions");
+      ExtendedNode node1 = (ExtendedNode)session1.getRootNode().getNode(accessTestRootPath + "/testCheckAndCleanPermissions");
       node1.clearACL();
       session1.save();
       // default
@@ -597,7 +610,7 @@ public class TestAccess extends BaseStandaloneTest
       assertEquals(8, node.getACL().getPermissionEntries().size());
       accessTestRoot.save();
       Session session1 = repository.login(new CredentialsImpl("john", "exo".toCharArray()));
-      NodeImpl node1 = (NodeImpl)session1.getRootNode().getNode("accessTestRoot/testSetAndRemovePermission");
+      NodeImpl node1 = (NodeImpl)session1.getRootNode().getNode(accessTestRootPath + "/testSetAndRemovePermission");
       assertEquals(8, node1.getACL().getPermissionEntries().size());
       assertEquals(node1.getACL().getOwner(), owner);
    }
@@ -670,7 +683,7 @@ public class TestAccess extends BaseStandaloneTest
 
       Session session1 = repository.login(new CredentialsImpl("mary", "exo".toCharArray()));
       ExtendedNode testRemoveSpecifiedNode =
-         (ExtendedNode)session1.getRootNode().getNode("accessTestRoot").getNode("testRemoveSpecified");
+         (ExtendedNode)session1.getRootNode().getNode(accessTestRootPath).getNode("testRemoveSpecified");
       testRemoveSpecifiedNode.removePermission(IdentityConstants.ANY);
 
       assertTrue(accessManager.hasPermission(testRemoveSpecifiedNode.getACL(), PermissionType.READ,
@@ -696,36 +709,8 @@ public class TestAccess extends BaseStandaloneTest
 
    public void testOperationsByOwner() throws Exception
    {
-      Session session1 = repository.login(new CredentialsImpl("john", "exo".toCharArray()));
-      Node accessTestRoot1 = session1.getRootNode().getNode("accessTestRoot");
-
-      accessTestRoot1.addMixin("exo:privilegeable");
-
-      Node testByOwnerNode = accessTestRoot1.addNode("testByOwnerNode");
-      testByOwnerNode.addMixin("exo:owneable");
-      testByOwnerNode.addMixin("exo:privilegeable");
-
-      session1.save();
-      session1.logout();
-
-      accessTestRoot = (ExtendedNode)session.getRootNode().getNode("accessTestRoot");
-
-      accessTestRoot.setPermission(accessTestRoot.getSession().getUserID(), PermissionType.ALL);
-      accessTestRoot.removePermission("john");
-      accessTestRoot.removePermission(IdentityConstants.ANY);
-      accessTestRoot.setPermission("john", new String[]{PermissionType.READ});
-
-      ExtendedNode testByOwnerNodeSystem = (ExtendedNode)accessTestRoot.getNode("testByOwnerNode");
-      testByOwnerNodeSystem.setPermission(accessTestRoot.getSession().getUserID(), PermissionType.ALL);
-      testByOwnerNodeSystem.removePermission("john");
-      testByOwnerNodeSystem.removePermission(IdentityConstants.ANY);
-      testByOwnerNodeSystem.setPermission("john", new String[]{PermissionType.READ});
-
-      session.save();
-
-      session1 = repository.login(new CredentialsImpl("john", "exo".toCharArray()));
-      accessTestRoot1 = session1.getRootNode().getNode("accessTestRoot");
-      testByOwnerNode = accessTestRoot1.getNode("testByOwnerNode");
+      Session session1 = loginAsJohn();
+      Node testByOwnerNode = createNodeOwnedByJohnReadableOnly(session1, JOHN_PERSONAL_FOLDER);
       try
       {
          Property prop = testByOwnerNode.setProperty("prop1", "val1");
@@ -742,9 +727,368 @@ public class TestAccess extends BaseStandaloneTest
          fail("AccessControlException should not have been thrown ");
       }
 
-      //john is node owner so he can remove no matter what permission are assigned to node
+      //john is node owner in his own personal folder so he can remove no matter what permission are assigned to node
       testByOwnerNode.remove();
       session1.save();
+      session1.logout();
+   }
+
+   /**
+    * Outside the owner's own personal folder, the owner has what the access
+    * list gives them, and nothing more by ownership (EXO-95007).
+    */
+   public void testOperationsByOwnerOutsideOwnPersonalFolder() throws Exception
+   {
+      Session session1 = loginAsJohn();
+      Node testByOwnerNode = createNodeOwnedByJohnReadableOnly(session1, SPACE_DRIVE);
+      try
+      {
+         // the list gives john read
+         assertEquals("testByOwnerNode", testByOwnerNode.getName());
+
+         assertRefused(() -> {
+            testByOwnerNode.setProperty("prop1", "val1");
+            session1.save();
+         });
+         session1.refresh(false);
+         assertRefused(() -> {
+            testByOwnerNode.addNode("test2");
+            session1.save();
+         });
+         session1.refresh(false);
+         assertRefused(() -> {
+            testByOwnerNode.addMixin("mix:referenceable");
+            session1.save();
+         });
+         session1.refresh(false);
+         assertRefused(() -> {
+            testByOwnerNode.remove();
+            session1.save();
+         });
+      }
+      finally
+      {
+         session1.logout();
+      }
+   }
+
+   /**
+    * Each core check passes the path of the node whose list it checks: a node
+    * john owns but whose list does not name him, in a folder of his own personal
+    * folder, is listed, found by a query and accepts what he adds, sets or
+    * removes; the same node in a space's drive does none of these (EXO-95007).
+    */
+   public void testOwnershipChecksUseTheNodePath() throws Exception
+   {
+      assertOwnershipChecks(JOHN_PERSONAL_FOLDER, true);
+      assertOwnershipChecks(SPACE_DRIVE, false);
+   }
+
+   private void assertOwnershipChecks(String folderPath, boolean granted) throws Exception
+   {
+      Session session1 = loginAsJohn();
+      // a folder john may read, holding a node he owns that names only the administrator
+      Node folder = createNodeOwnedByJohnReadableOnly(session1, folderPath);
+      String hiddenPath = createNodeOwnedByJohnNamingOnlyRoot(session1, folder);
+      session1.logout();
+
+      session1 = loginAsJohn();
+      try
+      {
+         Node folder1 = (Node)session1.getItem(folder.getPath());
+
+         // NodeImpl's listing of children
+         assertEquals(folderPath, granted, folder1.hasNodes() && folder1.getNodes().hasNext());
+         // QueryResultImpl's filter
+         NodeIterator found =
+            session1.getWorkspace().getQueryManager()
+               .createQuery("SELECT * FROM nt:base WHERE jcr:path = '" + hiddenPath + "'", Query.SQL).execute()
+               .getNodes();
+         assertEquals(folderPath, granted, found.hasNext());
+         // SessionImpl#checkPermission, on a path below the node, answered for the node
+         assertEquals(folderPath, granted, isPermitted(session1, hiddenPath + "/child", PermissionType.ADD_NODE));
+         assertEquals(folderPath, granted, isPermitted(session1, hiddenPath, PermissionType.SET_PROPERTY));
+
+         if (granted)
+         {
+            Node hidden = (Node)session1.getItem(hiddenPath);
+            // NodeImpl#checkPermission
+            ((ExtendedNode)hidden).checkPermission(PermissionType.REMOVE);
+            // the save-time checks: add node, set property, add mixin, remove
+            hidden.addNode("child");
+            hidden.setProperty("prop1", "val1");
+            session1.save();
+            hidden.addMixin("mix:referenceable");
+            hidden.addMixin("mix:lockable");
+            session1.save();
+            // NodeImpl's listings by name pattern and of properties
+            assertTrue(folder1.getNodes("hidden").hasNext());
+            assertTrue(hidden.getProperties().hasNext());
+            assertTrue(hidden.getProperties("prop*").hasNext());
+            // SessionDataManager#getReferences, on a property of a node john owns
+            Node target = hidden.addNode("target");
+            target.addMixin("mix:referenceable");
+            session1.save();
+            hidden.setProperty("ref", target);
+            session1.save();
+            assertEquals(1, target.getReferences().getSize());
+            // ItemImpl#save reads the referencing property's parent: refused as referenced, not as unreadable
+            try
+            {
+               target.remove();
+               session1.save();
+               fail("A referenced node should not be removed");
+            }
+            catch (ReferentialIntegrityException e)
+            {
+               session1.refresh(false);
+            }
+            hidden.getProperty("ref").remove();
+            session1.save();
+            // NodeImpl's lazy listing, used from the session's threshold of children on
+            Node many = hidden.addNode("many");
+            int threshold = SessionImpl.DEFAULT_LAZY_READ_THRESHOLD;
+            for (int i = 0; i < threshold; i++)
+            {
+               many.addNode("child" + i);
+            }
+            session1.save();
+            int listed = 0;
+            for (NodeIterator children = many.getNodes(); children.hasNext(); children.nextNode())
+            {
+               listed++;
+            }
+            assertEquals(threshold, listed);
+            // the same lazy listing for the properties of a node holding the threshold's count of them
+            for (int i = 0; i < threshold; i++)
+            {
+               many.setProperty("property" + i, "value");
+            }
+            session1.save();
+            int listedProperties = 0;
+            for (PropertyIterator properties = many.getProperties("property*"); properties.hasNext(); properties
+               .nextProperty())
+            {
+               listedProperties++;
+            }
+            assertEquals(threshold, listedProperties);
+            // NodeImpl's locks
+            hidden.lock(false, false);
+            hidden.unlock();
+            ((NodeImpl)hidden).lock(false, 60000L);
+            hidden.unlock();
+            // NodeImpl's versions, on a node inheriting the list and the owner
+            Node versioned = hidden.addNode("versioned");
+            versioned.addMixin("mix:versionable");
+            session1.save();
+            Version version = versioned.checkin();
+            versioned.checkout();
+            versioned.restore(version, true);
+            // NodeImpl#restore to a path below a node john owns
+            // a reference from outside its subtree: the restore's removal of it reads that property's parent
+            hidden.setProperty("versionedRef", versioned);
+            session1.save();
+            try
+            {
+               hidden.restore(version, "restoredVersioned", true);
+               fail("A referenced node should not be removed by a restore");
+            }
+            catch (ReferentialIntegrityException e)
+            {
+               session1.refresh(false);
+            }
+            hidden.getProperty("versionedRef").remove();
+            session1.save();
+            hidden.restore(version, "restoredVersioned", true);
+            assertTrue(hidden.hasNode("restoredVersioned"));
+            // NodeImpl's merge checks, each the method's first check: any refusal but the access check's
+            Node restored = hidden.getNode("restoredVersioned");
+            assertNotRefusedByAccess(() -> restored.cancelMerge(version));
+            assertNotRefusedByAccess(() -> restored.doneMerge(version));
+            assertNotRefusedByAccess(() -> restored.merge("noSuchWorkspace", true));
+            session1.refresh(false);
+            // SessionDataManager's check of a node added with an auto-created child
+            registerTestNodeTypes();
+            hidden.addNode("autoCreating", "exo:accessTestAutoCreating");
+            session1.save();
+            assertTrue(hidden.getNode("autoCreating").hasNode("exo:accessTestChild"));
+            hidden.getNode("child").remove();
+            session1.save();
+            hidden.remove();
+            session1.save();
+         }
+         else
+         {
+            try
+            {
+               session1.getItem(hiddenPath);
+               fail("john should not read " + hiddenPath);
+            }
+            catch (PathNotFoundException | AccessDeniedException e)
+            {
+               // expected: the list does not name john
+            }
+         }
+      }
+      finally
+      {
+         session1.logout();
+      }
+   }
+
+   /**
+    * Registers a node type with an auto-created child, under names of this test
+    * only: other test classes register their own types once per JVM, failing
+    * when a type already exists.
+    */
+   private void registerTestNodeTypes() throws Exception
+   {
+      String nodeTypes =
+         "<nodeTypes xmlns:nt=\"http://www.jcp.org/jcr/nt/1.0\">"
+            + "<nodeType name=\"exo:accessTestChildType\" isMixin=\"false\" hasOrderableChildNodes=\"false\""
+            + " primaryItemName=\"\"><supertypes><supertype>nt:base</supertype></supertypes></nodeType>"
+            + "<nodeType name=\"exo:accessTestAutoCreating\" isMixin=\"false\" hasOrderableChildNodes=\"false\""
+            + " primaryItemName=\"\"><supertypes><supertype>nt:base</supertype></supertypes><childNodeDefinitions>"
+            + "<childNodeDefinition name=\"exo:accessTestChild\" defaultPrimaryType=\"exo:accessTestChildType\""
+            + " autoCreated=\"true\" mandatory=\"false\" onParentVersion=\"COPY\" protected=\"false\""
+            + " sameNameSiblings=\"false\"><requiredPrimaryTypes>"
+            + "<requiredPrimaryType>exo:accessTestChildType</requiredPrimaryType></requiredPrimaryTypes>"
+            + "</childNodeDefinition></childNodeDefinitions></nodeType></nodeTypes>";
+      repositoryService.getCurrentRepository().getNodeTypeManager().registerNodeTypes(
+         new ByteArrayInputStream(nodeTypes.getBytes(StandardCharsets.UTF_8)), ExtendedNodeTypeManager.IGNORE_IF_EXISTS,
+         NodeTypeDataManager.TEXT_XML);
+   }
+
+   private Session loginAsJohn() throws RepositoryException
+   {
+      return repository.login(new CredentialsImpl("john", "exo".toCharArray()));
+   }
+
+   /**
+    * Creates, in a new folder below the given path, a node john owns, then lets
+    * the administrator restrict both lists to read for john.
+    *
+    * @return the node, read through john's session
+    */
+   private Node createNodeOwnedByJohnReadableOnly(Session session1, String parentPath) throws Exception
+   {
+      ExtendedNode parentSystem = (ExtendedNode)getOrCreatePath(parentPath).addNode("byOwner" + System.nanoTime());
+      session.save();
+
+      Node parent1 = (Node)session1.getItem(parentSystem.getPath());
+      parent1.addMixin("exo:privilegeable");
+      Node testByOwnerNode = parent1.addNode("testByOwnerNode");
+      testByOwnerNode.addMixin("exo:owneable");
+      testByOwnerNode.addMixin("exo:privilegeable");
+      session1.save();
+
+      // read again: the administrator's session sees the mixins john added
+      session.refresh(false);
+      parentSystem = (ExtendedNode)session.getItem(parentSystem.getPath());
+      restrictToReadForJohn(parentSystem);
+      restrictToReadForJohn((ExtendedNode)parentSystem.getNode("testByOwnerNode"));
+      session.save();
+
+      session1.refresh(false);
+      return parent1.getNode("testByOwnerNode");
+   }
+
+   /**
+    * Creates below a folder a node john owns whose list names only the
+    * administrator.
+    *
+    * @return the node's path
+    */
+   private String createNodeOwnedByJohnNamingOnlyRoot(Session session1, Node folder) throws Exception
+   {
+      // john needs the right to add it: the administrator gives it, then takes it back
+      ExtendedNode folderSystem = (ExtendedNode)session.getItem(folder.getPath());
+      folderSystem.setPermission("john", PermissionType.ALL);
+      session.save();
+      // read again: john's session sees the entry the administrator added
+      session1.refresh(false);
+      Node hidden = ((Node)session1.getItem(folder.getPath())).addNode("hidden");
+      hidden.addMixin("exo:owneable");
+      hidden.addMixin("exo:privilegeable");
+      session1.save();
+
+      session.refresh(false);
+      folderSystem = (ExtendedNode)session.getItem(folder.getPath());
+      restrictToReadForJohn(folderSystem);
+      ExtendedNode hiddenSystem = (ExtendedNode)folderSystem.getNode("hidden");
+      hiddenSystem.setPermission(session.getUserID(), PermissionType.ALL);
+      hiddenSystem.removePermission("john");
+      hiddenSystem.removePermission(IdentityConstants.ANY);
+      session.save();
+      assertEquals("john", hiddenSystem.getACL().getOwner());
+      return hiddenSystem.getPath();
+   }
+
+   private void restrictToReadForJohn(ExtendedNode node) throws RepositoryException
+   {
+      node.setPermission(session.getUserID(), PermissionType.ALL);
+      node.removePermission("john");
+      node.removePermission(IdentityConstants.ANY);
+      node.setPermission("john", new String[]{PermissionType.READ});
+   }
+
+   private Node getOrCreatePath(String path) throws RepositoryException
+   {
+      Node node = session.getRootNode();
+      for (String name : path.substring(1).split("/"))
+      {
+         node = node.hasNode(name) ? node.getNode(name) : node.addNode(name);
+      }
+      session.save();
+      return node;
+   }
+
+   private static boolean isPermitted(Session session, String path, String action) throws RepositoryException
+   {
+      try
+      {
+         session.checkPermission(path, action);
+         return true;
+      }
+      catch (AccessControlException e)
+      {
+         return false;
+      }
+   }
+
+   private static void assertRefused(RepositoryOperation operation) throws Exception
+   {
+      try
+      {
+         operation.run();
+         fail("The operation should have been refused");
+      }
+      catch (AccessDeniedException | AccessControlException e)
+      {
+         // expected
+      }
+   }
+
+   private static void assertNotRefusedByAccess(RepositoryOperation operation) throws Exception
+   {
+      try
+      {
+         operation.run();
+      }
+      catch (AccessDeniedException e)
+      {
+         fail("The operation should not have been refused by the access check: " + e.getMessage());
+      }
+      catch (RepositoryException e)
+      {
+         // a refusal of the operation itself, after the access check
+      }
+   }
+
+   @FunctionalInterface
+   private interface RepositoryOperation
+   {
+      void run() throws Exception;
    }
 
    public void testRemoveExoOwnable() throws Exception
@@ -760,7 +1104,7 @@ public class TestAccess extends BaseStandaloneTest
       accessTestRoot.getSession().save();
 
       Session session1 = repository.login(new CredentialsImpl("john", "exo".toCharArray()));
-      Node accessTestRoot1 = session1.getRootNode().getNode("accessTestRoot");
+      Node accessTestRoot1 = session1.getRootNode().getNode(accessTestRootPath);
       Node testRoot1 = accessTestRoot1.getNode("testRemoveExoOwnable");
 
       ExtendedNode subRoot1 = (ExtendedNode)testRoot1.getNode("subroot");
@@ -774,7 +1118,7 @@ public class TestAccess extends BaseStandaloneTest
       Session session2 = repository.login(new CredentialsImpl("john", "exo".toCharArray()));
 
       ExtendedNode subRoot2 =
-         (ExtendedNode)session2.getRootNode().getNode("accessTestRoot/testRemoveExoOwnable/subroot");
+         (ExtendedNode)session2.getRootNode().getNode(accessTestRootPath + "/testRemoveExoOwnable/subroot");
       assertEquals("john", subRoot2.getProperty("exo:owner").getString());
       assertEquals("john", subRoot2.getACL().getOwner());
       Node testNode2 = subRoot2.getNode("node");
@@ -1083,7 +1427,7 @@ public class TestAccess extends BaseStandaloneTest
       session.save();
 
       Session session1 = repository.login(new CredentialsImpl("john", "exo".toCharArray()));
-      ExtendedNode node1 = (ExtendedNode)session1.getRootNode().getNode("accessTestRoot/testSetOwneable");
+      ExtendedNode node1 = (ExtendedNode)session1.getRootNode().getNode(accessTestRootPath + "/testSetOwneable");
 
       try {
          node1.addMixin("exo:owneable");
@@ -1103,7 +1447,7 @@ public class TestAccess extends BaseStandaloneTest
       session.save();
 
       Session session2 = repository.login(new CredentialsImpl("mary", "exo".toCharArray()));
-      ExtendedNode node3 = (ExtendedNode)session2.getRootNode().getNode("accessTestRoot/testSetOwneable1");
+      ExtendedNode node3 = (ExtendedNode)session2.getRootNode().getNode(accessTestRootPath + "/testSetOwneable1");
 
       try {
          node3.addMixin("exo:owneable");
@@ -1134,7 +1478,7 @@ public class TestAccess extends BaseStandaloneTest
       session.save();
 
       Session session1 = repository.login(new CredentialsImpl("mary", "exo".toCharArray()));
-      ExtendedNode node1 = (ExtendedNode)session1.getRootNode().getNode("accessTestRoot/testSetOwneable/adminNode");
+      ExtendedNode node1 = (ExtendedNode)session1.getRootNode().getNode(accessTestRootPath + "/testSetOwneable/adminNode");
 
       try {
          node1.addMixin("exo:owneable");
