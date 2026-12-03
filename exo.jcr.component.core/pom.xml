@@ -149,47 +149,39 @@
 
       <dependency>
          <groupId>org.apache.tika</groupId>
-         <artifactId>tika-parsers</artifactId>
-         <exclusions>
-            <exclusion>
-               <groupId>javassist</groupId>
-               <artifactId>javassist</artifactId>
-            </exclusion>
-            <exclusion>
-               <groupId>org.apache.tika</groupId>
-               <artifactId>tika-core</artifactId>
-            </exclusion>
-            <exclusion>
-               <groupId>org.apache.cxf</groupId>
-               <artifactId>cxf-rt-rs-client</artifactId>
-            </exclusion>
-            <exclusion>
-               <groupId>org.apache.geronimo.specs</groupId>
-               <artifactId>geronimo-stax-api_1.0_spec</artifactId>
-            </exclusion>
-            <exclusion>
-               <groupId>org.apache.pdfbox</groupId>
-               <artifactId>pdfbox</artifactId>
-            </exclusion>
-            <exclusion>
-               <groupId>jdom</groupId>
-               <artifactId>jdom</artifactId>
-            </exclusion>
-            <exclusion>
-               <groupId>xml-apis</groupId>
-               <artifactId>xml-apis</artifactId>
-            </exclusion>
-            <exclusion>
-               <groupId>org.slf4j</groupId>
-               <artifactId>slf4j-simple</artifactId>
-            </exclusion>
-            <!-- Not used by default in Tika 1.5 and make conflicts with nekohtml
-            since it embed some of the nekohtml classes -->
-            <exclusion>
-               <groupId>de.l3s.boilerpipe</groupId>
-               <artifactId>boilerpipe</artifactId>
-            </exclusion>
-         </exclusions>
+         <artifactId>tika-parser-xml-module</artifactId>
+      </dependency>
+      <dependency>
+         <groupId>org.apache.tika</groupId>
+         <artifactId>tika-parser-microsoft-module</artifactId>
+      </dependency>
+      <dependency>
+         <groupId>org.apache.tika</groupId>
+         <artifactId>tika-parser-miscoffice-module</artifactId>
+      </dependency>
+      <dependency>
+         <groupId>org.apache.tika</groupId>
+         <artifactId>tika-parser-image-module</artifactId>
+      </dependency>
+      <dependency>
+         <groupId>org.apache.tika</groupId>
+         <artifactId>tika-parser-code-module</artifactId>
+      </dependency>
+      <dependency>
+         <groupId>org.apache.tika</groupId>
+         <artifactId>tika-parser-audiovideo-module</artifactId>
+      </dependency>
+      <dependency>
+         <groupId>org.apache.tika</groupId>
+         <artifactId>tika-parser-text-module</artifactId>
+      </dependency>
+      <dependency>
+         <groupId>org.apache.poi</groupId>
+         <artifactId>poi-scratchpad</artifactId>
+      </dependency>
+      <dependency>
+         <groupId>org.apache.pdfbox</groupId>
+         <artifactId>jempbox</artifactId>
       </dependency>
 
       <dependency>
@@ -395,6 +387,7 @@
                <include>**/*.ppt</include>
                <include>**/*.txt</include>
                <include>**/*.tiff</include>
+               <include>tika-types/*</include>
                <include>**/*.pdf</include>
                <include>**/*.dtd</include>
                <include>**/*.policy</include>

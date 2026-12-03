@@ -109,6 +109,7 @@
         <exclude>*:aspectjrt:jar</exclude>
         <exclude>*:bcmail-jdk15:jar</exclude>
         <exclude>*:bcprov-jdk15on:jar</exclude>
+        <exclude>*:bcprov-jdk18on:jar</exclude>
         <exclude>*:c3p0:jar</exclude>
         <exclude>*:cdi-api:jar</exclude>
         <exclude>*:common-common:jar</exclude>
@@ -143,6 +144,7 @@
         <exclude>*:jhighlight:jar</exclude>
         <exclude>*:jibx-run:jar</exclude>
         <exclude>*:json-simple:jar</exclude>
+        <exclude>*:jsoup:jar</exclude>
         <exclude>*:jsr250-api:jar</exclude>
         <exclude>*:jsr311-api:jar</exclude>
         <exclude>*:jta:jar</exclude>
@@ -173,6 +175,13 @@
         <exclude>org.jspecify:jspecify</exclude>
         <exclude>org.reactivestreams:reactive-streams</exclude>
         <exclude>io.reactivex.rxjava3:*</exclude>
+        <!-- Shipped by the base bundle (asm, JAXB runtime and its dependencies): the add-ons manager refuses a file name that exists -->
+        <exclude>*:asm:jar</exclude>
+        <exclude>*:jaxb-runtime:jar</exclude>
+        <exclude>*:jaxb-core:jar</exclude>
+        <exclude>*:txw2:jar</exclude>
+        <exclude>*:istack-commons-runtime:jar</exclude>
+        <exclude>*:angus-activation:jar</exclude>
       </excludes>
       <outputFileNameMapping>${artifact.artifactId}.${artifact.extension}</outputFileNameMapping>
       <useProjectArtifact>false</useProjectArtifact>

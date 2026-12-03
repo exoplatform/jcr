@@ -19,15 +19,18 @@ package org.exoplatform.services.document.impl.tika;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.Reader;
+import java.util.Arrays;
+import java.util.List;
 import java.util.Properties;
 import java.util.concurrent.Executor;
 
 import org.apache.tika.exception.TikaException;
 import org.apache.tika.metadata.DublinCore;
-import org.apache.tika.metadata.MSOffice;
 import org.apache.tika.metadata.Metadata;
+import org.apache.tika.metadata.Office;
 import org.apache.tika.metadata.OfficeOpenXMLCore;
 import org.apache.tika.metadata.Property;
+import org.apache.tika.metadata.TikaCoreProperties;
 import org.apache.tika.parser.ParseContext;
 import org.apache.tika.parser.Parser;
 import org.apache.tika.parser.ParsingReader;
@@ -220,15 +223,21 @@ public class TikaDocumentReader implements AdvancedDocumentReader
          // construct Properties set
          Properties props = new Properties();
          convertProperty(metadata, props, DCMetaData.CONTRIBUTOR, new String[]{DublinCore.CONTRIBUTOR.getName(),
-             MSOffice.LAST_AUTHOR});
+             TikaCoreProperties.MODIFIER.getName(), Office.LAST_AUTHOR.getName()});
          convertProperty(metadata, props, DCMetaData.COVERAGE, DublinCore.COVERAGE);
-         convertProperty(metadata, props, DCMetaData.CREATOR,
-                         new String[]{MSOffice.AUTHOR, DublinCore.CREATOR.getName()});
+         convertProperty(metadata, props, DCMetaData.CREATOR, new String[]{Office.AUTHOR.getName()});
+         if (!props.containsKey(DCMetaData.CREATOR))
+         {
+            // meta:initial-creator and dc:creator of an OpenDocument file both fill dublin core creator, in the order
+            // of meta.xml, and nothing tells them apart: the last one is taken, which is the dc:creator (the last
+            // editor) when meta:initial-creator comes first, as writers emit them
+            convertLastValue(metadata, props, DCMetaData.CREATOR, DublinCore.CREATOR.getName());
+         }
          // different parsers return date in different formats, so keep it as String
          convertProperty(metadata, props, DCMetaData.DATE, new Property[]{DublinCore.DATE,
-             MSOffice.LAST_SAVED, MSOffice.CREATION_DATE});
+             TikaCoreProperties.MODIFIED, TikaCoreProperties.CREATED});
          convertProperty(metadata, props, DCMetaData.DESCRIPTION, new String[]{DublinCore.DESCRIPTION.getName(),
-             MSOffice.COMMENTS});
+             TikaCoreProperties.COMMENTS.getName()});
          convertProperty(metadata, props, DCMetaData.FORMAT, DublinCore.FORMAT);
          convertProperty(metadata, props, DCMetaData.IDENTIFIER, DublinCore.IDENTIFIER);
          convertProperty(metadata, props, DCMetaData.LANGUAGE, DublinCore.LANGUAGE);
@@ -237,8 +246,7 @@ public class TikaDocumentReader implements AdvancedDocumentReader
          convertProperty(metadata, props, DCMetaData.RELATION, DublinCore.RELATION);
          convertProperty(metadata, props, DCMetaData.RESOURCE, DublinCore.SOURCE);
          convertProperty(metadata, props, DCMetaData.RIGHTS, DublinCore.RIGHTS);
-         convertProperty(metadata, props, DCMetaData.SUBJECT, new String[]{Metadata.SUBJECT,
-             OfficeOpenXMLCore.SUBJECT.getName(), DublinCore.SUBJECT.getName(), MSOffice.KEYWORDS});
+         convertSubject(metadata, props);
          convertProperty(metadata, props, DCMetaData.TITLE, DublinCore.TITLE);
          convertProperty(metadata, props, DCMetaData.TYPE, DublinCore.TYPE);
 
@@ -257,6 +265,41 @@ public class TikaDocumentReader implements AdvancedDocumentReader
                LOG.trace("An exception occurred: " + e.getMessage());
             }
          }
+      }
+   }
+
+   /**
+    * The subject of a document: its subject property when it has one, else its first dublin core subject which
+    * is not one of its keywords (a document's keywords are dublin core subjects too), else its first dublin core
+    * subject, else its keywords.
+    */
+   private void convertSubject(Metadata metadata, Properties props)
+   {
+      convertProperty(metadata, props, DCMetaData.SUBJECT, new String[]{OfficeOpenXMLCore.SUBJECT.getName()});
+      if (props.containsKey(DCMetaData.SUBJECT))
+      {
+         return;
+      }
+      List<String> keywords = Arrays.asList(metadata.getValues(Office.KEYWORDS.getName()));
+      String[] subjects = metadata.getValues(DublinCore.SUBJECT.getName());
+      for (String subject : subjects)
+      {
+         if (!keywords.contains(subject))
+         {
+            props.put(DCMetaData.SUBJECT, subject);
+            return;
+         }
+      }
+      convertProperty(metadata, props, DCMetaData.SUBJECT,
+                      new String[]{DublinCore.SUBJECT.getName(), Office.KEYWORDS.getName()});
+   }
+
+   private void convertLastValue(Metadata metadata, Properties props, QName jcrDCProp, String tikaPropertyName)
+   {
+      String[] values = metadata.getValues(tikaPropertyName);
+      if (values.length > 0)
+      {
+         props.put(jcrDCProp, values[values.length - 1]);
       }
    }
 
@@ -300,8 +343,8 @@ public class TikaDocumentReader implements AdvancedDocumentReader
          String value = (String)metadata.get(property);
          if (value != null)
          {
-            if (property.equals(DublinCore.DATE) || property.equals(MSOffice.LAST_SAVED)
-               || property.equals(MSOffice.CREATION_DATE))
+            if (property.equals(DublinCore.DATE) || property.equals(TikaCoreProperties.MODIFIED)
+               || property.equals(TikaCoreProperties.CREATED))
             {
                props.put(jcrDCProp, metadata.getDate(property));
                return;
