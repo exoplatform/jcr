@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" width="120" height="40">
+  <title>Svgtitle quarterly diagram</title>
+  <desc>Svgdesc describes the picture</desc>
+  <metadata><rdf:RDF><rdf:Description><dc:creator>Svgcreator Doe</dc:creator><dc:subject>Svgsubject</dc:subject></rdf:Description></rdf:RDF></metadata>
+  <text x="5" y="20">Svgtext hello vector</text>
+</svg>
