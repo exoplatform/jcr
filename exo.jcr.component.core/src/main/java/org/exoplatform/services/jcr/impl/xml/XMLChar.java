@@ -129,7 +129,6 @@ public class XMLChar
     * 
     * @param ch
     *          The character to check.
-    * @see org.apache.xerces.util.XMLChar#isValid
     */
    public static boolean isValid(int ch)
    {
