@@ -1914,6 +1914,9 @@ public class ISPNCacheWorkspaceStorageCache implements WorkspaceStorageCache, Ba
                   }
                }
             }
+            // The ACL of this child is computed from the parent's one, never from a sibling's:
+            // 'acl' is left untouched for the next children of the same parent
+            AccessControlList childAcl = acl;
             AccessControlList newAcl = null;
             if (hasExoOwneable)
             {
@@ -1930,19 +1933,19 @@ public class ISPNCacheWorkspaceStorageCache implements WorkspaceStorageCache, Ba
                   // No need to keep traversing the cache since the acl is the same
                   continue loop;
                }
-               acl = newAcl;
+               childAcl = newAcl;
             }
             // recreate with new path for child Nodes only
             PersistedNodeData newNode =
                new PersistedNodeData(prevNode.getIdentifier(), prevNode.getQPath(), prevNode.getParentIdentifier(),
                   prevNode.getPersistedVersion(), prevNode.getOrderNumber(), prevNode.getPrimaryTypeName(),
-                  prevNode.getMixinTypeNames(), acl);
+                  prevNode.getMixinTypeNames(), childAcl);
 
             // update this node
             cache.put(new CacheId(getOwnerId(), newNode.getIdentifier()), newNode);
 
-            // update childs recursive
-            updateChildsACL(newNode.getIdentifier(), acl);
+            // update childs recursive, from the ACL of this child
+            updateChildsACL(newNode.getIdentifier(), childAcl);
          }
       }
 
