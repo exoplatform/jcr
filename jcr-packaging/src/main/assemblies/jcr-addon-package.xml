@@ -123,7 +123,6 @@
         <exclude>*:commons-io:jar</exclude>
         <exclude>*:commons-lang3:jar</exclude>
         <exclude>*:dom4j:jar</exclude>
-        <exclude>*:fontbox:jar</exclude>
         <exclude>*:groovy-all:jar</exclude>
         <!-- Shipped by the distribution -->
         <exclude>org.apache.groovy:*</exclude>
