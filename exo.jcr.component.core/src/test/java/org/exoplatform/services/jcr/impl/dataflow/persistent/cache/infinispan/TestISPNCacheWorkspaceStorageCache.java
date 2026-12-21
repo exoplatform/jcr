@@ -48,6 +48,7 @@ import org.exoplatform.services.jcr.impl.storage.SystemDataContainerHolder;
 import org.exoplatform.services.jcr.impl.storage.WorkspaceDataContainerBase;
 import org.exoplatform.services.jcr.storage.WorkspaceDataContainer;
 import org.exoplatform.services.jcr.storage.WorkspaceStorageConnection;
+import org.exoplatform.services.jcr.util.IdGenerator;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -185,44 +186,51 @@ public class TestISPNCacheWorkspaceStorageCache extends WorkspaceStorageCacheBas
       InternalQName[] privilegeable = new InternalQName[]{Constants.EXO_PRIVILEGEABLE};
       InternalQName[] both = new InternalQName[]{Constants.EXO_OWNEABLE, Constants.EXO_PRIVILEGEABLE};
 
+      // The tests of the class share the cache region of the workspace, and putting a node keeps the one already in
+      // the region: every run takes ids and names of its own
+      String prefix = IdGenerator.generate();
+
       List<AccessControlEntry> oldEntries = aclEntries("oldEntry");
       List<AccessControlEntry> newEntries = aclEntries("newEntry");
       AccessControlList oldAcl = new AccessControlList("oldOwner", oldEntries);
       AccessControlList newAcl = new AccessControlList("newOwner", newEntries);
 
+      String parentId = prefix + "aclParent";
       NodeData parent =
-         new PersistedNodeData("aclParent", QPath.makeChildPath(Constants.ROOT_PATH, new InternalQName(null,
-            "aclParent")), Constants.ROOT_UUID, 1, 0, Constants.NT_UNSTRUCTURED, none, oldAcl);
+         new PersistedNodeData(parentId, QPath.makeChildPath(Constants.ROOT_PATH, new InternalQName(null, parentId)),
+            Constants.ROOT_UUID, 1, 0, Constants.NT_UNSTRUCTURED, none, oldAcl);
       cache.put(parent);
 
-      // the expected ACL of each node after the change, by node id
+      // the ACL of each node before the change and the expected one after it, by node id
+      Map<String, AccessControlList> before = new LinkedHashMap<String, AccessControlList>();
       Map<String, AccessControlList> expected = new LinkedHashMap<String, AccessControlList>();
       List<NodeData> childs = new ArrayList<NodeData>();
       Map<NodeData, NodeData> grandChilds = new LinkedHashMap<NodeData, NodeData>();
 
       // inheriting
-      addAclNode(parent, "aclChildA", none, oldAcl, newAcl, 0, true, childs, grandChilds, expected);
+      addAclNode(parent, prefix + "aclChildA", none, oldAcl, newAcl, 0, true, childs, grandChilds, before, expected);
       // own owner
       AccessControlList ownerB = new AccessControlList("ownerB", oldEntries);
-      addAclNode(parent, "aclChildB", owneable, ownerB, new AccessControlList("ownerB", newEntries), 1, true, childs,
-         grandChilds, expected);
+      addAclNode(parent, prefix + "aclChildB", owneable, ownerB, new AccessControlList("ownerB", newEntries), 1, true,
+         childs, grandChilds, before, expected);
       // own permission entries
       AccessControlList entriesC = new AccessControlList("oldOwner", aclEntries("entriesC"));
-      addAclNode(parent, "aclChildC", privilegeable, entriesC, new AccessControlList("newOwner",
-         aclEntries("entriesC")), 2, true, childs, grandChilds, expected);
+      addAclNode(parent, prefix + "aclChildC", privilegeable, entriesC, new AccessControlList("newOwner",
+         aclEntries("entriesC")), 2, true, childs, grandChilds, before, expected);
       // own owner
       AccessControlList ownerD = new AccessControlList("ownerD", oldEntries);
-      addAclNode(parent, "aclChildD", owneable, ownerD, new AccessControlList("ownerD", newEntries), 3, false, childs,
-         grandChilds, expected);
+      addAclNode(parent, prefix + "aclChildD", owneable, ownerD, new AccessControlList("ownerD", newEntries), 3, false,
+         childs, grandChilds, before, expected);
       // own permission entries
       AccessControlList entriesE = new AccessControlList("oldOwner", aclEntries("entriesE"));
-      addAclNode(parent, "aclChildE", privilegeable, entriesE, new AccessControlList("newOwner",
-         aclEntries("entriesE")), 4, false, childs, grandChilds, expected);
+      addAclNode(parent, prefix + "aclChildE", privilegeable, entriesE, new AccessControlList("newOwner",
+         aclEntries("entriesE")), 4, false, childs, grandChilds, before, expected);
       // inheriting
-      addAclNode(parent, "aclChildF", none, oldAcl, newAcl, 5, false, childs, grandChilds, expected);
+      addAclNode(parent, prefix + "aclChildF", none, oldAcl, newAcl, 5, false, childs, grandChilds, before, expected);
       // own owner and own permission entries: nothing changes for it, nor for its child
       AccessControlList ownerAndEntriesG = new AccessControlList("ownerG", aclEntries("entriesG"));
-      addAclNode(parent, "aclChildG", both, ownerAndEntriesG, ownerAndEntriesG, 6, true, childs, grandChilds, expected);
+      addAclNode(parent, prefix + "aclChildG", both, ownerAndEntriesG, ownerAndEntriesG, 6, true, childs, grandChilds,
+         before, expected);
 
       if (childsListCached)
       {
@@ -244,6 +252,14 @@ public class TestISPNCacheWorkspaceStorageCache extends WorkspaceStorageCacheBas
          }
       }
 
+      // the nodes hold the ACL they were put with: nothing of an earlier run is in the way
+      assertEquals("ACL of the node before the change", oldAcl.dump(), cachedAcl(cache, parentId).dump());
+      for (Map.Entry<String, AccessControlList> entry : before.entrySet())
+      {
+         assertEquals("ACL of " + entry.getKey() + " before the change", entry.getValue().dump(),
+            cachedAcl(cache, entry.getKey()).dump());
+      }
+
       // the ACL of the node changes
       NodeData changedParent =
          new PersistedNodeData(parent.getIdentifier(), parent.getQPath(), parent.getParentIdentifier(), 1, 0,
@@ -252,26 +268,34 @@ public class TestISPNCacheWorkspaceStorageCache extends WorkspaceStorageCacheBas
       chlog.add(new ItemState(changedParent, ItemState.MIXIN_CHANGED, false, null));
       cache.onSaveItems(new TransactionChangesLog(chlog));
 
-      assertEquals("ACL of the node", newAcl.dump(), ((NodeData)cache.get(parent.getIdentifier())).getACL().dump());
+      assertEquals("ACL of the node", newAcl.dump(), cachedAcl(cache, parentId).dump());
       for (Map.Entry<String, AccessControlList> entry : expected.entrySet())
       {
-         NodeData cached = (NodeData)cache.get(entry.getKey());
-         assertNotNull("Node " + entry.getKey() + " is not in the cache", cached);
-         assertEquals("ACL of " + entry.getKey(), entry.getValue().dump(), cached.getACL().dump());
+         assertEquals("ACL of " + entry.getKey(), entry.getValue().dump(), cachedAcl(cache, entry.getKey()).dump());
       }
    }
 
+   private static AccessControlList cachedAcl(WorkspaceStorageCache cache, String id)
+   {
+      NodeData cached = (NodeData)cache.get(id);
+      assertNotNull("Node " + id + " is not in the cache", cached);
+      return cached.getACL();
+   }
+
    /**
-    * Creates a child of the given node, with a child of its own inheriting its ACL, and registers their expected ACL.
+    * Creates a child of the given node, with a child of its own inheriting its ACL, and registers their ACL before
+    * the change and the expected one after it.
     */
    private void addAclNode(NodeData parent, String id, InternalQName[] mixins, AccessControlList acl,
       AccessControlList expectedAcl, int order, boolean withChild, List<NodeData> childs,
-      Map<NodeData, NodeData> grandChilds, Map<String, AccessControlList> expected)
+      Map<NodeData, NodeData> grandChilds, Map<String, AccessControlList> before,
+      Map<String, AccessControlList> expected)
    {
       NodeData child =
          new PersistedNodeData(id, QPath.makeChildPath(parent.getQPath(), new InternalQName(null, id)),
             parent.getIdentifier(), 1, order, Constants.NT_UNSTRUCTURED, mixins, acl);
       childs.add(child);
+      before.put(id, acl);
       expected.put(id, expectedAcl);
       if (withChild)
       {
@@ -279,6 +303,7 @@ public class TestISPNCacheWorkspaceStorageCache extends WorkspaceStorageCacheBas
             new PersistedNodeData(id + "Child", QPath.makeChildPath(child.getQPath(), new InternalQName(null, id
                + "Child")), id, 1, 0, Constants.NT_UNSTRUCTURED, new InternalQName[0], acl);
          grandChilds.put(child, grandChild);
+         before.put(grandChild.getIdentifier(), acl);
          expected.put(grandChild.getIdentifier(), expectedAcl);
       }
    }
