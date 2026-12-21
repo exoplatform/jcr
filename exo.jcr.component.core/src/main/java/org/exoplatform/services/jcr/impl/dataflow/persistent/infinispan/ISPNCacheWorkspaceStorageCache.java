@@ -62,6 +62,7 @@ import org.exoplatform.services.log.Log;
 import org.exoplatform.services.transaction.ActionNonTxAware;
 import org.exoplatform.services.transaction.TransactionService;
 import org.infinispan.Cache;
+import org.infinispan.CacheSet;
 import org.infinispan.context.Flag;
 import org.infinispan.lifecycle.ComponentStatus;
 import org.infinispan.notifications.Listener;
@@ -78,11 +79,9 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
-import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 
@@ -392,134 +391,6 @@ public class ISPNCacheWorkspaceStorageCache implements WorkspaceStorageCache, Ba
       public int compare(NodeData n1, NodeData n2)
       {
          return n1.getOrderNumber() - n2.getOrderNumber();
-      }
-   }
-
-   class ChildItemsIterator<T extends ItemData> implements Iterator<T>
-   {
-
-      private Iterator<String> childs;
-      private Iterator<Entry<CacheKey, Object>> entries; 
-      private String parentId;
-      private Class<? extends ItemData> type;
-      
-      private T next;
-      
-      ChildItemsIterator(String parentId, Class<? extends ItemData> type, CacheKey key)
-      {
-         Set<String> set = (Set<String>)cache.get(key);
-         if (set != null)
-         {
-            this.childs = ((Set<String>)cache.get(key)).iterator();
-         }
-         else
-         {
-            this.entries = cache.entrySet().iterator();
-            this.parentId = parentId;
-            this.type = type;
-         }
-         fetchNext();
-      }
-
-      protected void fetchNext()
-      {
-         if (childs != null)
-         {
-            // Case where all the children nodes have been loaded
-            if (childs.hasNext())
-            {
-               // traverse to the first existing or the end of children
-               T n = null;
-               do
-               {
-                  n = (T)cache.get(new CacheId(getOwnerId(), childs.next()));
-               }
-               while (n == null && childs.hasNext());
-               next = n;
-            }
-            else
-            {
-               next = null;
-            }
-         }
-         else
-         {
-            // Case where all the children nodes have not been loaded
-            if (entries.hasNext())
-            {
-               // traverse to the first children node or the end of the entry set
-               T n = null;
-               do
-               {
-                  Entry<CacheKey, Object> entry = entries.next();
-                  if (entry.getKey() instanceof CacheId && type.isInstance(entry.getValue()))
-                  {
-                     ItemData item = (ItemData)entry.getValue();
-                     if (parentId.equals(item.getParentIdentifier()))
-                     {
-                        n = (T)item;
-                     }
-                  }
-               }
-               while (n == null && entries.hasNext());
-               next = n;
-            }
-            else
-            {
-               next = null;
-            }
-         }
-      }
-
-      public boolean hasNext()
-      {
-         return next != null;
-      }
-
-      public T next()
-      {
-         if (next == null)
-         {
-            throw new NoSuchElementException();
-         }
-
-         final T current = next;
-         fetchNext();
-         return current;
-      }
-
-      public void remove()
-      {
-         throw new IllegalArgumentException("Not implemented");
-      }
-   }
-
-   class ChildNodesIterator<N extends NodeData> extends ChildItemsIterator<N>
-   {
-      ChildNodesIterator(String parentId)
-      {
-         super(parentId, NodeData.class, new CacheNodesId(getOwnerId(), parentId));
-      }
-
-      @Override
-      public N next()
-      {
-         return super.next();
-      }
-   }
-
-   class ChildPropertiesIterator<P extends PropertyData> extends ChildItemsIterator<P>
-   {
-
-      ChildPropertiesIterator(String parentId)
-      {
-         super(parentId, PropertyData.class, new CachePropsId(getOwnerId(), parentId));
-      }
-
-      @Override
-      public P next()
-      {
-         return super.next();
       }
    }
 
@@ -1570,6 +1441,17 @@ public class ISPNCacheWorkspaceStorageCache implements WorkspaceStorageCache, Ba
       caller.updateChildsACL(parentId, acl);
    }
 
+   /**
+    * Gives the entries the cache holds in the memory of this server, all of them: reading them is a scan of the whole
+    * cache.
+    *
+    * @return the entries of the cache
+    */
+   protected CacheSet<Entry<CacheKey, Object>> cachedEntries()
+   {
+      return cache.entrySet();
+   }
+
    public void beginTransaction()
    {
       cache.beginTransaction();
@@ -1882,16 +1764,31 @@ public class ISPNCacheWorkspaceStorageCache implements WorkspaceStorageCache, Ba
 
       /**
        * Update child Nodes ACLs.
+       * <p>
+       * Whatever the shape of the subtree, the cache is scanned at most once for the whole update: the children of
+       * a node whose list of children is cached are given by that list, those of any other node by the cached nodes
+       * grouped by parent, read when a first node needs them.
        *
        * @param parentId String - root node id of JCR subtree.
        * @param acl AccessControlList
        */
       protected void updateChildsACL(String parentId, AccessControlList acl)
       {
-         loop : for (Iterator<NodeData> iter = new ChildNodesIterator<NodeData>(parentId); iter.hasNext();)
-         {
-            NodeData prevNode = iter.next();
+         updateChildsACL(parentId, acl, new CachedNodesByParent(getOwnerId(),
+            ISPNCacheWorkspaceStorageCache.this::cachedEntries));
+      }
 
+      /**
+       * Update child Nodes ACLs of a subtree.
+       *
+       * @param parentId String - root node id of the subtree.
+       * @param acl AccessControlList
+       * @param cachedNodes the cached nodes grouped by parent, shared by the whole update
+       */
+      private void updateChildsACL(String parentId, AccessControlList acl, CachedNodesByParent cachedNodes)
+      {
+         loop : for (NodeData prevNode : getCachedChildNodes(parentId, cachedNodes))
+         {
             // is ACL changes on this node (i.e. ACL inheritance brokes)
             boolean hasExoPrivilegeable = false;
             boolean hasExoOwneable = false;
@@ -1945,8 +1842,36 @@ public class ISPNCacheWorkspaceStorageCache implements WorkspaceStorageCache, Ba
             cache.put(new CacheId(getOwnerId(), newNode.getIdentifier()), newNode);
 
             // update childs recursive, from the ACL of this child
-            updateChildsACL(newNode.getIdentifier(), childAcl);
+            updateChildsACL(newNode.getIdentifier(), childAcl, cachedNodes);
          }
+      }
+
+      /**
+       * Gives the children of a node held by the cache. The list of children of the node gives them when it is
+       * cached, otherwise the cached nodes of the parent do. The cached number of children of a node is not a list
+       * of its children.
+       *
+       * @param parentId String - id of the node.
+       * @param cachedNodes the cached nodes grouped by parent
+       * @return the children of the node held by the cache
+       */
+      private List<NodeData> getCachedChildNodes(String parentId, CachedNodesByParent cachedNodes)
+      {
+         Set<String> childIds = (Set<String>)cache.get(new CacheNodesId(getOwnerId(), parentId));
+         if (childIds == null || childIds instanceof FakeValueSet)
+         {
+            return cachedNodes.getChildNodes(parentId);
+         }
+         List<NodeData> childs = new ArrayList<NodeData>(childIds.size());
+         for (String childId : childIds)
+         {
+            NodeData child = (NodeData)cache.get(new CacheId(getOwnerId(), childId));
+            if (child != null)
+            {
+               childs.add(child);
+            }
+         }
+         return childs;
       }
 
       /**
