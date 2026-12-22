@@ -17,6 +17,9 @@
 package org.exoplatform.services.jcr.impl.dataflow.persistent.cache.infinispan;
 
 import org.exoplatform.container.configuration.ConfigurationManagerImpl;
+import org.exoplatform.services.jcr.access.AccessControlEntry;
+import org.exoplatform.services.jcr.access.AccessControlList;
+import org.exoplatform.services.jcr.access.PermissionType;
 import org.exoplatform.services.jcr.config.CacheEntry;
 import org.exoplatform.services.jcr.config.SimpleParameterEntry;
 import org.exoplatform.services.jcr.config.WorkspaceEntry;
@@ -43,11 +46,18 @@ import org.exoplatform.services.jcr.impl.dataflow.persistent.WorkspaceStorageCac
 import org.exoplatform.services.jcr.impl.dataflow.persistent.infinispan.ISPNCacheWorkspaceStorageCache;
 import org.exoplatform.services.jcr.impl.storage.SystemDataContainerHolder;
 import org.exoplatform.services.jcr.impl.storage.WorkspaceDataContainerBase;
+import org.exoplatform.services.jcr.infinispan.CacheKey;
 import org.exoplatform.services.jcr.storage.WorkspaceDataContainer;
 import org.exoplatform.services.jcr.storage.WorkspaceStorageConnection;
+import org.exoplatform.services.jcr.util.IdGenerator;
+import org.infinispan.CacheSet;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -68,6 +78,11 @@ public class TestISPNCacheWorkspaceStorageCache extends WorkspaceStorageCacheBas
    @Override
    public WorkspaceStorageCache getCacheImpl() throws Exception
    {
+      return new ISPNCacheWorkspaceStorageCache(workspaceEntry(), new ConfigurationManagerImpl());
+   }
+
+   private static WorkspaceEntry workspaceEntry()
+   {
       ArrayList<SimpleParameterEntry> list = new ArrayList<SimpleParameterEntry>();
       list.add(new SimpleParameterEntry("infinispan-configuration", "jar:/conf/standalone/test-infinispan-config.xml"));
 
@@ -76,7 +91,7 @@ public class TestISPNCacheWorkspaceStorageCache extends WorkspaceStorageCacheBas
       WorkspaceEntry workspaceEntry = new WorkspaceEntry();
       workspaceEntry.setUniqueName("WS_UUID");
       workspaceEntry.setCache(entry);
-      return new ISPNCacheWorkspaceStorageCache(workspaceEntry, new ConfigurationManagerImpl());
+      return workspaceEntry;
    }
 
    public void testRaceConditions() throws Exception
@@ -150,6 +165,368 @@ public class TestISPNCacheWorkspaceStorageCache extends WorkspaceStorageCacheBas
       result = cwdm.getChildNodesCount(parentNode);
       assertEquals(2, result);
       assertEquals(2, con.getChildNodesCountCalls.get());
+   }
+
+   /**
+    * The cached ACL of each child of a node whose ACL changes is computed from the ACL of that node, whatever the
+    * other children are: those inheriting it, those with their own owner and those with their own permission entries,
+    * each with a child of its own.
+    */
+   public void testChildsACLComputedFromParentACL() throws Exception
+   {
+      assertChildsACLComputedFromParentACL(ChildsCache.LIST);
+   }
+
+   /**
+    * Same as {@link #testChildsACLComputedFromParentACL()}, the children being found by scanning the cache since
+    * the list of children of the node is not cached.
+    */
+   public void testChildsACLComputedFromParentACLWithoutChildsList() throws Exception
+   {
+      assertChildsACLComputedFromParentACL(ChildsCache.NONE);
+   }
+
+   /**
+    * Same as {@link #testChildsACLComputedFromParentACL()}, the cache holding the number of children of the node and
+    * of each child having one, and no list of children.
+    */
+   public void testChildsACLComputedFromParentACLWithChildsCountOnly() throws Exception
+   {
+      assertChildsACLComputedFromParentACL(ChildsCache.COUNT);
+   }
+
+   /**
+    * Same as {@link #testChildsACLComputedFromParentACL()}, over a subtree of several levels: below the node whose ACL
+    * changes, a node holds the list of its children, their number only or nothing of them, one under the other. The
+    * list of children of the node whose ACL changes is cached.
+    */
+   public void testChildsACLComputedThroughNodesOfEachChildsCacheWithChildsList() throws Exception
+   {
+      assertChildsACLComputedThroughNodesOfEachChildsCache(ChildsCache.LIST);
+   }
+
+   /**
+    * Same as {@link #testChildsACLComputedThroughNodesOfEachChildsCacheWithChildsList()}, the cache holding the number
+    * of children of the node whose ACL changes, and no list of them.
+    */
+   public void testChildsACLComputedThroughNodesOfEachChildsCacheWithChildsCountOnly() throws Exception
+   {
+      assertChildsACLComputedThroughNodesOfEachChildsCache(ChildsCache.COUNT);
+   }
+
+   /**
+    * What the cache holds of the children of a node: their list, their number only or nothing.
+    */
+   private static enum ChildsCache {
+      LIST, COUNT, NONE
+   }
+
+   /**
+    * A cache counting the scans of its entries.
+    */
+   private static class ScanCountingCache extends ISPNCacheWorkspaceStorageCache
+   {
+      private final AtomicInteger scans = new AtomicInteger();
+
+      ScanCountingCache(WorkspaceEntry workspaceEntry) throws Exception
+      {
+         super(workspaceEntry, new ConfigurationManagerImpl());
+      }
+
+      @Override
+      protected CacheSet<Map.Entry<CacheKey, Object>> cachedEntries()
+      {
+         scans.incrementAndGet();
+         return super.cachedEntries();
+      }
+   }
+
+   private void assertChildsACLComputedFromParentACL(ChildsCache childsCache) throws Exception
+   {
+      ScanCountingCache cache = new ScanCountingCache(workspaceEntry());
+      InternalQName[] none = new InternalQName[0];
+      InternalQName[] owneable = new InternalQName[]{Constants.EXO_OWNEABLE};
+      InternalQName[] privilegeable = new InternalQName[]{Constants.EXO_PRIVILEGEABLE};
+      InternalQName[] both = new InternalQName[]{Constants.EXO_OWNEABLE, Constants.EXO_PRIVILEGEABLE};
+
+      // The tests of the class share the cache region of the workspace, and putting a node keeps the one already in
+      // the region: every run takes ids and names of its own
+      String prefix = IdGenerator.generate();
+
+      List<AccessControlEntry> oldEntries = aclEntries("oldEntry");
+      List<AccessControlEntry> newEntries = aclEntries("newEntry");
+      AccessControlList oldAcl = new AccessControlList("oldOwner", oldEntries);
+      AccessControlList newAcl = new AccessControlList("newOwner", newEntries);
+
+      String parentId = prefix + "aclParent";
+      NodeData parent =
+         new PersistedNodeData(parentId, QPath.makeChildPath(Constants.ROOT_PATH, new InternalQName(null, parentId)),
+            Constants.ROOT_UUID, 1, 0, Constants.NT_UNSTRUCTURED, none, oldAcl);
+      cache.put(parent);
+
+      // the ACL of each node before the change and the expected one after it, by node id
+      Map<String, AccessControlList> before = new LinkedHashMap<String, AccessControlList>();
+      Map<String, AccessControlList> expected = new LinkedHashMap<String, AccessControlList>();
+      List<NodeData> childs = new ArrayList<NodeData>();
+      Map<NodeData, NodeData> grandChilds = new LinkedHashMap<NodeData, NodeData>();
+
+      // inheriting
+      addAclNode(parent, prefix + "aclChildA", none, oldAcl, newAcl, 0, true, childs, grandChilds, before, expected);
+      // own owner
+      AccessControlList ownerB = new AccessControlList("ownerB", oldEntries);
+      addAclNode(parent, prefix + "aclChildB", owneable, ownerB, new AccessControlList("ownerB", newEntries), 1, true,
+         childs, grandChilds, before, expected);
+      // own permission entries
+      AccessControlList entriesC = new AccessControlList("oldOwner", aclEntries("entriesC"));
+      addAclNode(parent, prefix + "aclChildC", privilegeable, entriesC, new AccessControlList("newOwner",
+         aclEntries("entriesC")), 2, true, childs, grandChilds, before, expected);
+      // own owner
+      AccessControlList ownerD = new AccessControlList("ownerD", oldEntries);
+      addAclNode(parent, prefix + "aclChildD", owneable, ownerD, new AccessControlList("ownerD", newEntries), 3, false,
+         childs, grandChilds, before, expected);
+      // own permission entries
+      AccessControlList entriesE = new AccessControlList("oldOwner", aclEntries("entriesE"));
+      addAclNode(parent, prefix + "aclChildE", privilegeable, entriesE, new AccessControlList("newOwner",
+         aclEntries("entriesE")), 4, false, childs, grandChilds, before, expected);
+      // inheriting
+      addAclNode(parent, prefix + "aclChildF", none, oldAcl, newAcl, 5, false, childs, grandChilds, before, expected);
+      // own owner and own permission entries: nothing changes for it, nor for its child
+      AccessControlList ownerAndEntriesG = new AccessControlList("ownerG", aclEntries("entriesG"));
+      addAclNode(parent, prefix + "aclChildG", both, ownerAndEntriesG, ownerAndEntriesG, 6, true, childs, grandChilds,
+         before, expected);
+
+      if (childsCache == ChildsCache.LIST)
+      {
+         cache.addChildNodes(parent, childs);
+         for (Map.Entry<NodeData, NodeData> entry : grandChilds.entrySet())
+         {
+            cache.addChildNodes(entry.getKey(), Collections.singletonList(entry.getValue()));
+         }
+         // a node with no child has an empty list of children
+         for (NodeData child : childs)
+         {
+            if (!grandChilds.containsKey(child))
+            {
+               cache.addChildNodes(child, Collections.<NodeData> emptyList());
+            }
+         }
+         for (NodeData grandChild : grandChilds.values())
+         {
+            cache.addChildNodes(grandChild, Collections.<NodeData> emptyList());
+         }
+      }
+      else
+      {
+         for (NodeData child : childs)
+         {
+            cache.put(child);
+         }
+         for (NodeData grandChild : grandChilds.values())
+         {
+            cache.put(grandChild);
+         }
+         if (childsCache == ChildsCache.COUNT)
+         {
+            cache.addChildNodesCount(parent, childs.size());
+            for (NodeData child : grandChilds.keySet())
+            {
+               cache.addChildNodesCount(child, 1);
+            }
+            assertEquals("Number of children of the node", childs.size(), cache.getChildNodesCount(parent));
+            assertNull("List of children of the node", cache.getChildNodes(parent));
+         }
+      }
+
+      // the nodes hold the ACL they were put with: nothing of an earlier run is in the way
+      assertEquals("ACL of the node before the change", oldAcl.dump(), cachedAcl(cache, parentId).dump());
+      for (Map.Entry<String, AccessControlList> entry : before.entrySet())
+      {
+         assertEquals("ACL of " + entry.getKey() + " before the change", entry.getValue().dump(),
+            cachedAcl(cache, entry.getKey()).dump());
+      }
+
+      // the ACL of the node changes
+      NodeData changedParent =
+         new PersistedNodeData(parent.getIdentifier(), parent.getQPath(), parent.getParentIdentifier(), 1, 0,
+            Constants.NT_UNSTRUCTURED, none, newAcl);
+      PlainChangesLog chlog = new PlainChangesLogImpl();
+      chlog.add(new ItemState(changedParent, ItemState.MIXIN_CHANGED, false, null));
+      cache.scans.set(0);
+      cache.onSaveItems(new TransactionChangesLog(chlog));
+
+      assertEquals("ACL of the node", newAcl.dump(), cachedAcl(cache, parentId).dump());
+      for (Map.Entry<String, AccessControlList> entry : expected.entrySet())
+      {
+         assertEquals("ACL of " + entry.getKey(), entry.getValue().dump(), cachedAcl(cache, entry.getKey()).dump());
+      }
+      // the cache is not scanned when each node has its list of children, and once otherwise
+      assertEquals("Scans of the cache", childsCache == ChildsCache.LIST ? 0 : 1, cache.scans.get());
+   }
+
+   private void assertChildsACLComputedThroughNodesOfEachChildsCache(ChildsCache rootChildsCache) throws Exception
+   {
+      ScanCountingCache cache = new ScanCountingCache(workspaceEntry());
+      InternalQName[] none = new InternalQName[0];
+      InternalQName[] owneable = new InternalQName[]{Constants.EXO_OWNEABLE};
+      InternalQName[] privilegeable = new InternalQName[]{Constants.EXO_PRIVILEGEABLE};
+
+      // The tests of the class share the cache region of the workspace, and putting a node keeps the one already in
+      // the region: every run takes ids and names of its own
+      String prefix = IdGenerator.generate();
+
+      AccessControlList beforeAcl = new AccessControlList("ownerBefore", aclEntries("entryBefore"));
+      AccessControlList afterAcl = new AccessControlList("ownerAfter", aclEntries("entryAfter"));
+
+      // the ACL of each node before the change and the expected one after it, by node id
+      Map<String, AccessControlList> before = new LinkedHashMap<String, AccessControlList>();
+      Map<String, AccessControlList> expected = new LinkedHashMap<String, AccessControlList>();
+
+      String rootId = prefix + "deepRoot";
+      NodeData root =
+         new PersistedNodeData(rootId, QPath.makeChildPath(Constants.ROOT_PATH, new InternalQName(null, rootId)),
+            Constants.ROOT_UUID, 1, 0, Constants.NT_UNSTRUCTURED, none, beforeAcl);
+      cache.put(root);
+
+      // a chain of nodes inheriting the ACL
+      NodeData a = putAclNode(cache, root, prefix + "deepA", none, beforeAcl, afterAcl, 0, before, expected);
+      NodeData a1 = putAclNode(cache, a, prefix + "deepA1", none, beforeAcl, afterAcl, 0, before, expected);
+      NodeData a2 = putAclNode(cache, a1, prefix + "deepA2", none, beforeAcl, afterAcl, 0, before, expected);
+      NodeData a3 = putAclNode(cache, a2, prefix + "deepA3", none, beforeAcl, afterAcl, 0, before, expected);
+      NodeData a4 = putAclNode(cache, a3, prefix + "deepA4", none, beforeAcl, afterAcl, 0, before, expected);
+      // own permission entries, with two children inheriting from it, one of them with a child with its own owner,
+      // that has a child inheriting from it
+      AccessControlList entriesB = new AccessControlList("ownerBefore", aclEntries("entriesB"));
+      AccessControlList entriesBAfter = new AccessControlList("ownerAfter", aclEntries("entriesB"));
+      NodeData b =
+         putAclNode(cache, root, prefix + "deepB", privilegeable, entriesB, entriesBAfter, 1, before, expected);
+      NodeData b1 = putAclNode(cache, b, prefix + "deepB1", none, entriesB, entriesBAfter, 0, before, expected);
+      NodeData b2 = putAclNode(cache, b, prefix + "deepB2", none, entriesB, entriesBAfter, 1, before, expected);
+      AccessControlList ownerB11 = new AccessControlList("ownerB11", aclEntries("entryBefore"));
+      AccessControlList ownerB11After = new AccessControlList("ownerB11", aclEntries("entriesB"));
+      NodeData b11 =
+         putAclNode(cache, b1, prefix + "deepB11", owneable, ownerB11, ownerB11After, 0, before, expected);
+      NodeData b111 = putAclNode(cache, b11, prefix + "deepB111", none, ownerB11, ownerB11After, 0, before, expected);
+      // a node of another subtree, which keeps its ACL
+      String otherId = prefix + "deepOther";
+      NodeData other =
+         new PersistedNodeData(otherId, QPath.makeChildPath(Constants.ROOT_PATH, new InternalQName(null, otherId)),
+            Constants.ROOT_UUID, 1, 1, Constants.NT_UNSTRUCTURED, none, beforeAcl);
+      cache.put(other);
+      NodeData otherChild = putAclNode(cache, other, prefix + "deepOtherChild", none, beforeAcl, beforeAcl, 0, before,
+         expected);
+
+      // what the cache holds of the children of each node
+      cacheChilds(cache, root, rootChildsCache, a, b);
+      cacheChilds(cache, a, ChildsCache.COUNT, a1);
+      cacheChilds(cache, a1, ChildsCache.LIST, a2);
+      cacheChilds(cache, a2, ChildsCache.NONE, a3);
+      cacheChilds(cache, a3, ChildsCache.COUNT, a4);
+      cacheChilds(cache, a4, ChildsCache.COUNT);
+      cacheChilds(cache, b, ChildsCache.NONE, b1, b2);
+      cacheChilds(cache, b1, ChildsCache.COUNT, b11);
+      cacheChilds(cache, b2, ChildsCache.COUNT);
+      cacheChilds(cache, b11, ChildsCache.LIST, b111);
+      cacheChilds(cache, b111, ChildsCache.NONE);
+      cacheChilds(cache, other, ChildsCache.COUNT, otherChild);
+
+      assertEquals("ACL of the node before the change", beforeAcl.dump(), cachedAcl(cache, rootId).dump());
+      for (Map.Entry<String, AccessControlList> entry : before.entrySet())
+      {
+         assertEquals("ACL of " + entry.getKey() + " before the change", entry.getValue().dump(),
+            cachedAcl(cache, entry.getKey()).dump());
+      }
+
+      // the ACL of the node changes
+      NodeData changedRoot =
+         new PersistedNodeData(root.getIdentifier(), root.getQPath(), root.getParentIdentifier(), 1, 0,
+            Constants.NT_UNSTRUCTURED, none, afterAcl);
+      PlainChangesLog chlog = new PlainChangesLogImpl();
+      chlog.add(new ItemState(changedRoot, ItemState.MIXIN_CHANGED, false, null));
+      cache.scans.set(0);
+      cache.onSaveItems(new TransactionChangesLog(chlog));
+
+      assertEquals("ACL of the node", afterAcl.dump(), cachedAcl(cache, rootId).dump());
+      for (Map.Entry<String, AccessControlList> entry : expected.entrySet())
+      {
+         assertEquals("ACL of " + entry.getKey(), entry.getValue().dump(), cachedAcl(cache, entry.getKey()).dump());
+      }
+      assertEquals("Scans of the cache", 1, cache.scans.get());
+   }
+
+   /**
+    * Puts a child of the given node and registers its ACL before the change and the expected one after it.
+    */
+   private static NodeData putAclNode(WorkspaceStorageCache cache, NodeData parent, String id, InternalQName[] mixins,
+      AccessControlList acl, AccessControlList expectedAcl, int order, Map<String, AccessControlList> before,
+      Map<String, AccessControlList> expected)
+   {
+      NodeData node =
+         new PersistedNodeData(id, QPath.makeChildPath(parent.getQPath(), new InternalQName(null, id)),
+            parent.getIdentifier(), 1, order, Constants.NT_UNSTRUCTURED, mixins, acl);
+      cache.put(node);
+      before.put(id, acl);
+      expected.put(id, expectedAcl);
+      return node;
+   }
+
+   /**
+    * Has the cache hold the given kind of what it holds of the children of a node.
+    */
+   private static void cacheChilds(WorkspaceStorageCache cache, NodeData parent, ChildsCache childsCache,
+      NodeData... childs)
+   {
+      if (childsCache == ChildsCache.LIST)
+      {
+         cache.addChildNodes(parent, Arrays.asList(childs));
+         assertNotNull("List of children of " + parent.getIdentifier(), cache.getChildNodes(parent));
+      }
+      else if (childsCache == ChildsCache.COUNT)
+      {
+         cache.addChildNodesCount(parent, childs.length);
+         assertEquals("Number of children of " + parent.getIdentifier(), childs.length,
+            cache.getChildNodesCount(parent));
+         assertNull("List of children of " + parent.getIdentifier(), cache.getChildNodes(parent));
+      }
+   }
+
+   private static AccessControlList cachedAcl(WorkspaceStorageCache cache, String id)
+   {
+      NodeData cached = (NodeData)cache.get(id);
+      assertNotNull("Node " + id + " is not in the cache", cached);
+      return cached.getACL();
+   }
+
+   /**
+    * Creates a child of the given node, with a child of its own inheriting its ACL, and registers their ACL before
+    * the change and the expected one after it.
+    */
+   private void addAclNode(NodeData parent, String id, InternalQName[] mixins, AccessControlList acl,
+      AccessControlList expectedAcl, int order, boolean withChild, List<NodeData> childs,
+      Map<NodeData, NodeData> grandChilds, Map<String, AccessControlList> before,
+      Map<String, AccessControlList> expected)
+   {
+      NodeData child =
+         new PersistedNodeData(id, QPath.makeChildPath(parent.getQPath(), new InternalQName(null, id)),
+            parent.getIdentifier(), 1, order, Constants.NT_UNSTRUCTURED, mixins, acl);
+      childs.add(child);
+      before.put(id, acl);
+      expected.put(id, expectedAcl);
+      if (withChild)
+      {
+         NodeData grandChild =
+            new PersistedNodeData(id + "Child", QPath.makeChildPath(child.getQPath(), new InternalQName(null, id
+               + "Child")), id, 1, 0, Constants.NT_UNSTRUCTURED, new InternalQName[0], acl);
+         grandChilds.put(child, grandChild);
+         before.put(grandChild.getIdentifier(), acl);
+         expected.put(grandChild.getIdentifier(), expectedAcl);
+      }
+   }
+
+   private static List<AccessControlEntry> aclEntries(String identity)
+   {
+      List<AccessControlEntry> entries = new ArrayList<AccessControlEntry>();
+      entries.add(new AccessControlEntry(identity, PermissionType.READ));
+      return entries;
    }
 
    /**
