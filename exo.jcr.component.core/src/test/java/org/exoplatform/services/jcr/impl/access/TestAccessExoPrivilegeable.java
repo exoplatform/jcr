@@ -293,6 +293,35 @@ public class TestAccessExoPrivilegeable extends BaseStandaloneTest
    }
 
    /**
+    * Restoring a version which doesn't have exo:privilegeable: the node and its child take the permission entries of
+    * the parent again.
+    */
+   public void testRestoreAVersionWithoutExoPrivilegeable() throws Exception
+   {
+      String[] paths = createPlainNodeWithChild("testRestoreAVersionWithoutExoPrivilegeable");
+      NodeImpl node = (NodeImpl)session.getItem(paths[0]);
+      node.addMixin("mix:versionable");
+      session.save();
+      node.checkin();
+      node.checkout();
+      List<String> inherited = readACLs(paths);
+
+      node.addMixin("exo:privilegeable");
+      node.setPermission(session.getUserID(), PermissionType.ALL);
+      node.setPermission("mary", new String[]{PermissionType.READ});
+      session.save();
+      List<String> own = readACLs(paths);
+      assertTrue("Permissions of the node: " + own, own.get(0).contains("mary"));
+      assertTrue("Permissions of the child: " + own, own.get(1).contains("mary"));
+
+      node.restore("1", true);
+
+      assertFalse(((NodeImpl)session.getItem(paths[0])).isNodeType("exo:privilegeable"));
+      assertEquals("ACLs after the restore", inherited, readACLs(paths));
+      assertCachedACLsAsStored(paths);
+   }
+
+   /**
     * Removing exo:owneable from a node whose children were read: the node and the children inheriting its owner take
     * the one of its parent, the permission entries stay the ones of the node and the children with their own
     * permission entries or owner keep them.
