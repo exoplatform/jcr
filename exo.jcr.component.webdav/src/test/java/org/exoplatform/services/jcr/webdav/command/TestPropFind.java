@@ -82,7 +82,7 @@ public class TestPropFind extends BaseStandaloneTest
    private String propFindXML =
       "<?xml version=\"1.0\" encoding=\"utf-8\" ?><D:propfind xmlns:D=\"DAV:\">"
          + "<D:prop xmlns:webdav=\"http://www.exoplatform.org/jcr/webdav\">"
-         + "<webdav:Author/><webdav:author/><webdave:DingALing/></D:prop></D:propfind>";
+         + "<webdav:Author/><webdav:author/><webdav:DingALing/></D:prop></D:propfind>";
 
    private String multiPropFindXML = "<?xml version=\"1.0\" encoding=\"utf-8\" ?><D:propfind xmlns:D=\"DAV:\">"
       + "<D:prop xmlns:webdav=\"http://www.exoplatform.org/jcr/webdav\">" + "<" + WEBDAV_TEST_PROPERTY
