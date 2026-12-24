@@ -20,6 +20,7 @@ package org.exoplatform.services.jcr.impl.core.lock.infinispan;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -335,6 +336,66 @@ public class TestISPNLockUpgradeClaim
          }
          throw e;
       }
+   }
+
+   @Test
+   public void testANodeThatReadsNoRowInADroppedClaimTableDefers() throws Exception
+   {
+      execute("CREATE TABLE " + lockTable + legacyTable);
+      // Another node takes the claim table over before this node adds its reserved row, which is then refused
+      DataSource refused = onStatement("INSERT INTO " + claimTable, () -> {
+         try
+         {
+            claim(System.currentTimeMillis());
+         }
+         catch (SQLException e)
+         {
+            throw new IllegalStateException(e);
+         }
+      });
+
+      assertFalse(upgrade(droppingTheClaimDuringItsRead(refused)).run());
+
+      assertEquals(List.of(), releases);
+      assertFalse(tableExists(claimTable));
+   }
+
+   @Test
+   public void testARefusedReservedRowStopsTheUpgradeWhileTheClaimTableHasNoRow() throws Exception
+   {
+      execute("CREATE TABLE " + lockTable + legacyTable);
+      SQLException refusal = new SQLException("The reserved row is refused");
+      DataSource failing = onPreparedStatement(dataSource, "INSERT INTO " + claimTable, (insert, method, args) -> {
+         if (method.getName().equals("executeUpdate"))
+         {
+            throw refusal;
+         }
+         return invoke(insert, method, args);
+      });
+
+      Future<Boolean> upgraded = executor.submit(upgrade(failing)::run);
+
+      ExecutionException failure = assertThrows(ExecutionException.class, () -> upgraded.get(30, TimeUnit.SECONDS));
+      assertSame(refusal, failure.getCause().getCause());
+      assertTrue(tableExists(claimTable));
+      assertTrue(releases.isEmpty());
+   }
+
+   @Test
+   public void testAWaitingNodeThatReadsNoRowInADroppedClaimTableGoesOn() throws Exception
+   {
+      // Another node renamed the old table and holds the claim, which it drops while this node reads its heartbeat
+      execute("CREATE TABLE " + claimTable + legacyTable);
+      claim(System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(1));
+      // Asked to stop, the node would fail if it took the dropped claim table for a claim to wait for
+      ISPNLockUpgrade upgrade = new ISPNLockUpgrade(workspace, droppingTheClaimDuringItsRead(dataSource), dataSource,
+                                                    table, this::release, () -> true, STALE_AFTER, POLL_INTERVAL,
+                                                    ISPNLockUpgrade.BATCH_SIZE);
+
+      assertFalse(upgrade.run());
+
+      assertEquals(List.of(), releases);
+      assertFalse(tableExists(claimTable));
    }
 
    @Test
@@ -739,6 +800,49 @@ public class TestISPNLockUpgradeClaim
             });
          });
       });
+   }
+
+   /**
+    * The data source, whose prepared statements that start with the given text are run through the handler.
+    */
+   private static DataSource onPreparedStatement(DataSource source, String statement,
+                                                 Handler<PreparedStatement> handler)
+   {
+      return proxy(DataSource.class, source, (target, method, args) -> {
+         Object result = invoke(target, method, args);
+         if (!method.getName().equals("getConnection"))
+         {
+            return result;
+         }
+         return proxy(Connection.class, (Connection) result, (connection, connectionMethod, connectionArgs) -> {
+            Object connectionResult = invoke(connection, connectionMethod, connectionArgs);
+            if (!connectionMethod.getName().equals("prepareStatement")
+               || !((String) connectionArgs[0]).startsWith(statement))
+            {
+               return connectionResult;
+            }
+            return proxy(PreparedStatement.class, (PreparedStatement) connectionResult, handler);
+         });
+      });
+   }
+
+   /**
+    * The data source, on which the claim table is dropped while a node reads its reserved row, and that read answers
+    * no row, as HSQLDB can: the row is removed just before the read, and the table dropped just after it.
+    */
+   private DataSource droppingTheClaimDuringItsRead(DataSource source)
+   {
+      return onPreparedStatement(source, "SELECT " + table.timestampColumnName() + " FROM " + claimTable,
+                                 (select, method, args) -> {
+                                    if (!method.getName().equals("executeQuery"))
+                                    {
+                                       return invoke(select, method, args);
+                                    }
+                                    execute("DELETE FROM " + claimTable);
+                                    Object row = invoke(select, method, args);
+                                    execute("DROP TABLE " + claimTable);
+                                    return row;
+                                 });
    }
 
    private interface Handler<T>
