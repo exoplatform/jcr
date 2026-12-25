@@ -194,15 +194,13 @@ public class ISPNLockTableHandler extends AbstractLockTableHandler
    /**
     * Check store table existing
     */
-   protected boolean tableExists()
+   protected boolean tableExists() throws SQLException
    {
+      // Named first: the name takes a connection of its own
+      String tableName = getTableName();
       try (Connection connection = openConnection())
       {
-         return JDBCUtils.tableExists(getTableName(), connection);
-      }
-      catch (SQLException e)
-      {
-         return false;
+         return JDBCUtils.tableExists(tableName, connection);
       }
    }
 
