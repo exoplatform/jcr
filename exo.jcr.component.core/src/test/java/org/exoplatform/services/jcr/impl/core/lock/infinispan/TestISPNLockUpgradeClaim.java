@@ -18,6 +18,7 @@
  */
 package org.exoplatform.services.jcr.impl.core.lock.infinispan;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertSame;
@@ -39,12 +40,14 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -68,7 +71,9 @@ import org.infinispan.persistence.jdbc.configuration.JdbcStringBasedStoreConfigu
 import org.infinispan.persistence.jdbc.configuration.TableManipulationConfiguration;
 import org.junit.After;
 import org.junit.Before;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.Timeout;
 
 /**
  * The claim of the upgrade of a lock store between nodes that start together, each one an upgrade on the same
@@ -86,6 +91,17 @@ public class TestISPNLockUpgradeClaim
     * A schema of another platform on the same database, which the account can see.
     */
    protected static final String OTHER_SCHEMA = "other_platform";
+
+   /**
+    * A node that waits for itself does not hold the test.
+    */
+   @Rule
+   public final Timeout timeout = Timeout.seconds(60);
+
+   /**
+    * The callers that gave a connection back with autocommit off.
+    */
+   private final List<String> givenBackWithAutoCommitOff = Collections.synchronizedList(new ArrayList<>());
 
    private final List<List<String>> releases = Collections.synchronizedList(new ArrayList<>());
 
@@ -109,7 +125,7 @@ public class TestISPNLockUpgradeClaim
    @Before
    public void createDatabase() throws Exception
    {
-      dataSource = createDataSource();
+      dataSource = autoCommitOff() ? handingOutAutoCommitOff(createDataSource()) : createDataSource();
       workspace = new WorkspaceEntry();
       workspace.setName("ws");
       workspace.setUniqueName("repo_ws");
@@ -149,6 +165,42 @@ public class TestISPNLockUpgradeClaim
       executor.shutdownNow();
       executor.awaitTermination(1, TimeUnit.MINUTES);
       dropDatabase();
+      assertEquals("Connections given back with autocommit off", List.of(), givenBackWithAutoCommitOff);
+   }
+
+   /**
+    * Whether the data source hands out its connections with autocommit off, as a pool hands out a connection whose
+    * borrower left it off and does not set it back.
+    */
+   protected boolean autoCommitOff()
+   {
+      return false;
+   }
+
+   private DataSource handingOutAutoCommitOff(DataSource source)
+   {
+      return proxy(DataSource.class, source, (target, method, args) -> {
+         Object result = invoke(target, method, args);
+         if (!method.getName().equals("getConnection"))
+         {
+            return result;
+         }
+         Connection connection = (Connection) result;
+         connection.setAutoCommit(false);
+         String taker = StackWalker.getInstance()
+                                   .walk(frames -> frames.filter(frame -> !frame.getClassName().contains("Test"))
+                                                         .filter(frame -> frame.getClassName().contains(".lock."))
+                                                         .findFirst()
+                                                         .map(Object::toString)
+                                                         .orElse("the test"));
+         return proxy(Connection.class, connection, (taken, connectionMethod, connectionArgs) -> {
+            if (connectionMethod.getName().equals("close") && !taken.isClosed() && !taken.getAutoCommit())
+            {
+               givenBackWithAutoCommitOff.add(taker);
+            }
+            return invoke(taken, connectionMethod, connectionArgs);
+         });
+      });
    }
 
    /**
@@ -247,6 +299,107 @@ public class TestISPNLockUpgradeClaim
    }
 
    @Test
+   public void testANodeAloneUpgradesTheOldTableWithoutWaiting() throws Exception
+   {
+      execute("CREATE TABLE " + lockTable + legacyTable);
+
+      Future<Boolean> upgraded = executor.submit(upgrade(dataSource)::run);
+
+      assertTrue(upgraded.get(30, TimeUnit.SECONDS));
+      assertEquals(List.of(List.of("node1", "node2")), releases);
+      assertFalse(tableExists(lockTable));
+      assertFalse(tableExists(claimTable));
+   }
+
+   @Test
+   public void testWhatTheLastBorrowerLeftOpenIsNotCommitted() throws Exception
+   {
+      execute("CREATE TABLE " + lockTable + legacyTable);
+      // Each connection comes with a write its last borrower neither committed nor rolled back
+      DataSource pending = proxy(DataSource.class, dataSource, (target, method, args) -> {
+         Object result = invoke(target, method, args);
+         if (method.getName().equals("getConnection"))
+         {
+            Connection connection = (Connection) result;
+            connection.setAutoCommit(false);
+            try (Statement statement = connection.createStatement())
+            {
+               statement.executeUpdate("INSERT INTO JCR_SITEM (ID, CONTAINER_NAME) VALUES ('" + UUID.randomUUID()
+                  + "', 'left')");
+            }
+         }
+         return result;
+      });
+
+      assertTrue(upgrade(pending).run());
+
+      assertEquals(0, count("SELECT COUNT(*) FROM JCR_SITEM WHERE CONTAINER_NAME = 'left'"));
+   }
+
+   @Test
+   public void testTheReleaseOfLocksDoesNotMakeTheUpgradeWaitForItself() throws Exception
+   {
+      execute("CREATE TABLE " + lockTable + legacyTable);
+      // A pool that sets nothing back on a connection given back to it, and two nodes released one after the other
+      DataSource pool = pool(dataSource, 3);
+      ISPNLockUpgrade.LockReleaser save = nodes -> releaseAsASaveDoes(pool, nodes);
+      ISPNLockUpgrade upgrade = new ISPNLockUpgrade(workspace, pool, pool, table, save, STALE_AFTER, POLL_INTERVAL, 1);
+
+      Future<Boolean> upgraded = executor.submit(upgrade::run);
+
+      assertTrue(upgraded.get(30, TimeUnit.SECONDS));
+      assertEquals(List.of(List.of("node1"), List.of("node2")), releases);
+      assertFalse(tableExists(claimTable));
+   }
+
+   @Test
+   public void testAConnectionThatCannotBeSetInAutoCommitIsClosed() throws Exception
+   {
+      for (String failing : List.of("rollback", "setAutoCommit"))
+      {
+         SQLException refusal = new SQLException("The connection refuses " + failing);
+         SQLException closing = new SQLException("The connection refuses to close");
+         AtomicBoolean closed = new AtomicBoolean();
+         Connection broken = proxy(Connection.class, connect(), (connection, method, args) -> {
+            if (method.getName().equals("getAutoCommit"))
+            {
+               return false;
+            }
+            if (method.getName().equals(failing))
+            {
+               throw refusal;
+            }
+            if (method.getName().equals("close"))
+            {
+               closed.set(true);
+               invoke(connection, method, args);
+               throw closing;
+            }
+            // Neither call reaches the connection, which stays in autocommit
+            return method.getName().equals("rollback") ? null : invoke(connection, method, args);
+         });
+
+         SQLException failure = assertThrows(SQLException.class, () -> ISPNLockTableHandler.inAutoCommit(broken));
+
+         assertSame(refusal, failure);
+         assertArrayEquals(new Throwable[]{closing}, failure.getSuppressed());
+         assertTrue(closed.get());
+      }
+   }
+
+   @Test
+   public void testTheLocksRemovedAtStartAreRemoved() throws Exception
+   {
+      execute("CREATE TABLE " + lockTable + " (id VARCHAR(512) NOT NULL, data " + binaryType()
+         + ", timestamp BIGINT NOT NULL, segment_id INTEGER NOT NULL, PRIMARY KEY (id))");
+      execute("INSERT INTO " + lockTable + " (id, timestamp, segment_id) VALUES ('node2', 0, 0)");
+
+      new ISPNLockTableHandler(workspace, dataSource, table).cleanLocks();
+
+      assertEquals(0, count("SELECT COUNT(*) FROM " + lockTable));
+   }
+
+   @Test
    public void testOneNodeWinsTheRename() throws Exception
    {
       execute("CREATE TABLE " + lockTable + legacyTable);
@@ -317,7 +470,7 @@ public class TestISPNLockUpgradeClaim
 
    private boolean hasReservedRow() throws SQLException
    {
-      try (Connection connection = dataSource.getConnection();
+      try (Connection connection = connect();
            PreparedStatement select = connection.prepareStatement("SELECT COUNT(*) FROM " + claimTable + " WHERE "
               + table.idColumnName() + " = ?"))
       {
@@ -739,6 +892,66 @@ public class TestISPNLockUpgradeClaim
    }
 
 
+   /**
+    * Releases the locks as a save of the items does: on a connection of the pool, with autocommit off and then a
+    * commit, which is given back to the pool as it is.
+    */
+   private int releaseAsASaveDoes(DataSource pool, List<String> nodes) throws RepositoryException
+   {
+      try (Connection connection = pool.getConnection())
+      {
+         connection.setAutoCommit(false);
+         try (Statement statement = connection.createStatement())
+         {
+            for (String node : nodes)
+            {
+               statement.executeUpdate("DELETE FROM JCR_SITEM WHERE PARENT_ID = 'ws" + node + "'");
+            }
+         }
+         connection.commit();
+      }
+      catch (SQLException e)
+      {
+         throw new RepositoryException(e);
+      }
+      return release(nodes);
+   }
+
+   /**
+    * A pool of the given size on the data source, which hands out the connection given back the longest ago and sets
+    * nothing back on it.
+    */
+   private static DataSource pool(DataSource source, int size) throws SQLException
+   {
+      BlockingQueue<Connection> idle = new LinkedBlockingQueue<>();
+      for (int i = 0; i < size; i++)
+      {
+         idle.add(source.getConnection());
+      }
+      return proxy(DataSource.class, source, (target, method, args) -> {
+         if (!method.getName().equals("getConnection"))
+         {
+            return invoke(target, method, args);
+         }
+         AtomicBoolean taken = new AtomicBoolean(true);
+         return proxy(Connection.class, idle.remove(), (connection, connectionMethod, connectionArgs) -> {
+            if (connectionMethod.getName().equals("close"))
+            {
+               if (taken.compareAndSet(true, false))
+               {
+                  idle.add(connection);
+               }
+               return null;
+            }
+            if (connectionMethod.getName().equals("isClosed"))
+            {
+               return !taken.get();
+            }
+            return invoke(connection, connectionMethod, connectionArgs);
+         });
+      });
+   }
+
    private static boolean isCount(String sql, String table)
    {
       return sql.startsWith("select count(*)") && sql.matches("(?s).* from " + Pattern.quote(table) + "([ )].*)?");
@@ -901,9 +1114,30 @@ public class TestISPNLockUpgradeClaim
       return upgraded;
    }
 
+   /**
+    * A connection of the test itself, in autocommit whatever the data source hands out.
+    */
+   private Connection connect() throws SQLException
+   {
+      Connection connection = dataSource.getConnection();
+      connection.setAutoCommit(true);
+      return connection;
+   }
+
+   private long count(String sql) throws SQLException
+   {
+      try (Connection connection = connect();
+           Statement statement = connection.createStatement();
+           ResultSet count = statement.executeQuery(sql))
+      {
+         count.next();
+         return count.getLong(1);
+      }
+   }
+
    private void claim(long heartbeat) throws SQLException
    {
-      try (Connection connection = dataSource.getConnection();
+      try (Connection connection = connect();
            PreparedStatement insert = connection.prepareStatement("INSERT INTO " + claimTable
               + " (id, data, timestamp) VALUES (?, ?, ?)"))
       {
@@ -916,7 +1150,7 @@ public class TestISPNLockUpgradeClaim
 
    private void heartbeat(long heartbeat)
    {
-      try (Connection connection = dataSource.getConnection();
+      try (Connection connection = connect();
            PreparedStatement update = connection.prepareStatement("UPDATE " + claimTable
               + " SET timestamp = ? WHERE id = ?"))
       {
@@ -932,7 +1166,7 @@ public class TestISPNLockUpgradeClaim
 
    protected boolean tableExists(String name) throws SQLException
    {
-      try (Connection connection = dataSource.getConnection())
+      try (Connection connection = connect())
       {
          return JDBCUtils.tableExists(name, connection);
       }
@@ -940,7 +1174,7 @@ public class TestISPNLockUpgradeClaim
 
    protected void execute(String sql) throws SQLException
    {
-      try (Connection connection = dataSource.getConnection(); Statement statement = connection.createStatement())
+      try (Connection connection = connect(); Statement statement = connection.createStatement())
       {
          statement.executeUpdate(sql);
       }

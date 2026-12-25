@@ -77,6 +77,47 @@ public class ISPNLockTableHandler extends AbstractLockTableHandler
    }
 
    /**
+    * A connection in autocommit, for statements that nothing commits. A pool may hand out a connection whose borrower
+    * left autocommit off, as a save of the items does, the upgrade's own release of locks included, and does not set it
+    * back: the statements would keep their locks there, which the next statement, on another connection, waits for. The
+    * connection goes back to the pool in autocommit, as a new one. A connection that cannot be set so is closed.
+    */
+   static Connection inAutoCommit(Connection connection) throws SQLException
+   {
+      try
+      {
+         if (!connection.getAutoCommit())
+         {
+            // What the last borrower left open is dropped, not committed
+            connection.rollback();
+            connection.setAutoCommit(true);
+         }
+         return connection;
+      }
+      catch (SQLException e)
+      {
+         try
+         {
+            connection.close();
+         }
+         catch (SQLException closing)
+         {
+            e.addSuppressed(closing);
+         }
+         throw e;
+      }
+   }
+
+   /**
+    * {@inheritDoc} The connection is in autocommit.
+    */
+   @Override
+   protected Connection openConnection() throws SQLException
+   {
+      return inAutoCommit(super.openConnection());
+   }
+
+   /**
     * {@inheritDoc}
     */
    protected InspectionQuery getSelectQuery() throws SQLException
