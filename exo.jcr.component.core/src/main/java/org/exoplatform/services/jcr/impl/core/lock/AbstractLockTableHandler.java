@@ -68,11 +68,11 @@ public abstract class AbstractLockTableHandler implements LockTableHandler
       ResultSet resultSet = null;
       PreparedStatement preparedStatement = null;
 
+      // Built first: naming the table may take a connection of its own
+      InspectionQuery query = getSelectQuery();
       Connection jdbcConnection = openConnection();
       try
       {
-         InspectionQuery query = getSelectQuery();
-
          preparedStatement = jdbcConnection.prepareStatement(query.getStatement());
          resultSet = preparedStatement.executeQuery();
 
@@ -100,11 +100,10 @@ public abstract class AbstractLockTableHandler implements LockTableHandler
       ResultSet resultSet = null;
       PreparedStatement preparedStatement = null;
 
+      InspectionQuery query = getDeleteQuery(nodeId);
       Connection jdbcConnection = openConnection();
       try
       {
-         InspectionQuery query = getDeleteQuery(nodeId);
-
          preparedStatement = jdbcConnection.prepareStatement(query.getStatement());
          preparedStatement.executeUpdate();
       }
@@ -130,11 +129,10 @@ public abstract class AbstractLockTableHandler implements LockTableHandler
       ResultSet resultSet = null;
       PreparedStatement preparedStatement = null;
 
+      InspectionQuery query = getDeleteAllQuery();
       Connection jdbcConnection = openConnection();
       try
       {
-         InspectionQuery query = getDeleteAllQuery();
-
          preparedStatement = jdbcConnection.prepareStatement(query.getStatement());
          preparedStatement.executeUpdate();
       }
