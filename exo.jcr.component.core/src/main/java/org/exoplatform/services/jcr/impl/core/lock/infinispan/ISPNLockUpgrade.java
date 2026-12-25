@@ -203,11 +203,16 @@ class ISPNLockUpgrade
                // A claim is awaited first: a node that lost the race to the claim reads it here
                if (!tableExists(connection, claimTable))
                {
-                  if (!isLegacy(connection, lockTable))
+                  if (isLegacy(connection, lockTable))
+                  {
+                     upgraded |= claim(connection, lockTable, claimTable) && upgrade(connection, claimTable);
+                  }
+                  // Another node may have renamed the old table to the claim table since the lookup above: the claim
+                  // table is looked up again, after the old table, before this node goes on
+                  else if (!tableExists(connection, claimTable))
                   {
                      return upgraded;
                   }
-                  upgraded |= claim(connection, lockTable, claimTable) && upgrade(claimTable);
                   continue;
                }
                Long claimed = readHeartbeat(connection, claimTable);
@@ -218,7 +223,8 @@ class ISPNLockUpgrade
                   claimWithoutRowSince = claimWithoutRowSince == 0 ? now : claimWithoutRowSince;
                   if (now - claimWithoutRowSince >= staleAfter)
                   {
-                     upgraded |= insertClaimUnlessPresent(connection, claimTable) && upgrade(claimTable);
+                     upgraded |= insertClaimUnlessPresent(connection, lockTable, claimTable)
+                        && upgrade(connection, claimTable);
                      continue;
                   }
                }
@@ -226,10 +232,11 @@ class ISPNLockUpgrade
                {
                   continue;
                }
-               else if (now - claimed >= staleAfter)
+               else if (now - claimed >= staleAfter
+                  && takeOver(connection, claimTable, claimed) && upgrade(connection, claimTable))
                {
                   // A lock table without segment column left beside the claim is upgraded next
-                  upgraded |= takeOver(connection, claimTable, claimed) && upgrade(claimTable);
+                  upgraded = true;
                   continue;
                }
                if (!waiting)
@@ -360,7 +367,8 @@ class ISPNLockUpgrade
    }
 
    /**
-    * Whether the lock table exists without the segment column of the lock store.
+    * Whether the lock table exists without the segment column of the lock store. The node that claims the upgrade may
+    * rename the table at any time: a read that fails on a table that is not there any more answers no.
     */
    private boolean isLegacy(Connection connection, String lockTable) throws SQLException
    {
@@ -368,6 +376,28 @@ class ISPNLockUpgrade
       {
          return false;
       }
+      try
+      {
+         return lacksSegmentColumn(connection, lockTable);
+      }
+      catch (SQLException e)
+      {
+         if (!existsAfter(connection, lockTable, e))
+         {
+            return false;
+         }
+         // After the rename, a node that ended the upgrade may have created the new store under the same name: the
+         // table is read once more, and a second failure stops the start
+         LOG.debug("Reading the lock table {} again", lockTable, e);
+         return lacksSegmentColumn(connection, lockTable);
+      }
+   }
+
+   /**
+    * Whether a table has no segment column.
+    */
+   private boolean lacksSegmentColumn(Connection connection, String lockTable) throws SQLException
+   {
       try (Statement statement = connection.createStatement();
            ResultSet empty = statement.executeQuery("SELECT * FROM " + lockTable + " WHERE 1 = 0"))
       {
@@ -388,22 +418,10 @@ class ISPNLockUpgrade
     * is run by the tests on HSQLDB, MySQL and PostgreSQL only: the SQL Server, Sybase and DB2 forms follow each engine's
     * documented statement, and Oracle takes the ALTER TABLE form; none of them is run by a test.
     */
-   private boolean claim(Connection connection, String lockTable, String claimTable) throws SQLException
+   private boolean claim(Connection connection, String lockTable, String claimTable)
+      throws SQLException, RepositoryException
    {
-      String dialect = DialectDetecter.detect(connection.getMetaData());
-      String rename;
-      if (dialect.startsWith(DBConstants.DB_DIALECT_MSSQL) || dialect.startsWith(DBConstants.DB_DIALECT_SYBASE))
-      {
-         rename = "EXEC sp_rename '" + unquote(lockTable) + "', '" + unquote(claimTable) + "'";
-      }
-      else if (dialect.startsWith(DBConstants.DB_DIALECT_DB2))
-      {
-         rename = "RENAME TABLE " + lockTable + " TO " + claimTable;
-      }
-      else
-      {
-         rename = "ALTER TABLE " + lockTable + " RENAME TO " + claimTable;
-      }
+      String rename = renameStatement(connection, lockTable, claimTable);
       try (Statement statement = connection.createStatement())
       {
          statement.executeUpdate(rename);
@@ -419,7 +437,24 @@ class ISPNLockUpgrade
       }
       // A node that stalls here longer than staleAfter finds the reserved row added by another node, which took the
       // claim table over, or the claim table already dropped: it then defers to that node
-      return insertClaimUnlessPresent(connection, claimTable);
+      return insertClaimUnlessPresent(connection, lockTable, claimTable);
+   }
+
+   /**
+    * @return the statement that renames a table on the database of the connection
+    */
+   private static String renameStatement(Connection connection, String table, String newName) throws SQLException
+   {
+      String dialect = DialectDetecter.detect(connection.getMetaData());
+      if (dialect.startsWith(DBConstants.DB_DIALECT_MSSQL) || dialect.startsWith(DBConstants.DB_DIALECT_SYBASE))
+      {
+         return "EXEC sp_rename '" + unquote(table) + "', '" + unquote(newName) + "'";
+      }
+      if (dialect.startsWith(DBConstants.DB_DIALECT_DB2))
+      {
+         return "RENAME TABLE " + table + " TO " + newName;
+      }
+      return "ALTER TABLE " + table + " RENAME TO " + newName;
    }
 
    private void insertClaim(Connection connection, String claimTable) throws SQLException
@@ -438,10 +473,19 @@ class ISPNLockUpgrade
    }
 
    /**
-    * Adds the reserved row to a claim table left without one, unless another node added it meanwhile.
+    * Adds the reserved row to a claim table left without one, unless another node added it meanwhile. A claim table
+    * with the segment column is no claim but the new store: a node that read the old table before another node upgraded
+    * it renamed the store created since under the same name. The store gets its name back, unless another node created
+    * a store under that name meanwhile.
     */
-   private boolean insertClaimUnlessPresent(Connection connection, String claimTable) throws SQLException
+   private boolean insertClaimUnlessPresent(Connection connection, String lockTable, String claimTable)
+      throws SQLException, RepositoryException
    {
+      if (tableExists(connection, claimTable) && !isLegacy(connection, claimTable))
+      {
+         renameBack(connection, claimTable, lockTable);
+         return false;
+      }
       try
       {
          insertClaim(connection, claimTable);
@@ -455,6 +499,41 @@ class ISPNLockUpgrade
          }
          LOG.debug("The claim {} was taken by another node", claimTable, e);
          return false;
+      }
+   }
+
+   /**
+    * Gives the new store its name back, unless another node gave it meanwhile. When a table was created under that name
+    * meanwhile, the error says what to do with the two.
+    */
+   private void renameBack(Connection connection, String claimTable, String lockTable)
+      throws SQLException, RepositoryException
+   {
+      String rename = renameStatement(connection, claimTable, lockTable);
+      try (Statement statement = connection.createStatement())
+      {
+         statement.executeUpdate(rename);
+         LOG.warn("The lock store {} was renamed to {} after its upgrade: it has its name back", lockTable, claimTable);
+      }
+      catch (SQLException e)
+      {
+         if (!existsAfter(connection, claimTable, e))
+         {
+            LOG.debug("The lock store {} got its name back from another node", lockTable, e);
+            return;
+         }
+         if (!existsAfter(connection, lockTable, e))
+         {
+            throw e;
+         }
+         throw new RepositoryException("The lock store of the workspace " + workspace.getUniqueName()
+            + " cannot get its name back: the table " + claimTable + " holds it, renamed after its upgrade, and a"
+            + " table " + lockTable + " was created under its name meanwhile. Stop all the nodes of the cluster, keep"
+            + " under the name " + lockTable + " the one of the two tables that has the column "
+            + table.segmentColumnName() + " (" + lockTable + " itself when both have it: it holds the locks taken since"
+            + " the rename), drop the other one, then start"
+            + " the nodes again. The JCR nodes locked in the dropped table only keep their lock properties and cannot"
+            + " be locked again until the repository check repairs them.", e);
       }
    }
 
@@ -490,24 +569,60 @@ class ISPNLockUpgrade
    }
 
    /**
-    * Takes the claim over, with an update that only the first node that read this heartbeat can do.
+    * Takes the claim over, with an update that only the first node that read this heartbeat can do. The connection of
+    * the caller goes back to the pool first: the write takes its own, and a pool may have one left only.
     */
-   private boolean takeOver(Connection connection, String claimTable, long claimed)
+   private boolean takeOver(Connection claiming, String claimTable, long claimed) throws SQLException
    {
       LOG.info("Taking over the upgrade of the lock store of the workspace {}, whose heartbeat is {} ms old",
          workspace.getUniqueName(), System.currentTimeMillis() - claimed);
-      return beat(connection, claimTable, claimed);
+      claiming.close();
+      return beat(claimTable, claimed);
    }
 
    /**
-    * Writes a new heartbeat, provided the reserved row holds the given one.
+    * Writes a new heartbeat, provided the reserved row holds the given one. A write that fails while the claim table is
+    * there is made once more, on another connection since the first one may be lost, and a second failure stops the
+    * start. A single failed write also stops the start when the lookup of the claim table after it fails.
+    *
+    * @return false if another node took the claim over or dropped the claim table
     */
-   private boolean beat(Connection connection, String claimTable, long expected)
+   private boolean beat(String claimTable, long expected) throws SQLException
    {
       long now = Math.max(System.currentTimeMillis(), expected + 1);
-      try (PreparedStatement update = connection.prepareStatement("UPDATE " + claimTable + " SET "
-         + table.dataColumnName() + " = ?, " + table.timestampColumnName() + " = ? WHERE " + table.idColumnName()
-         + " = ? AND " + table.timestampColumnName() + " = ?"))
+      for (boolean again = false;; again = true)
+      {
+         try
+         {
+            return writeHeartbeat(claimTable, expected, now);
+         }
+         catch (SQLException e)
+         {
+            if (!isStillThere(claimTable, e))
+            {
+               LOG.debug("The claim {} is gone", claimTable, e);
+               return false;
+            }
+            if (again)
+            {
+               throw e;
+            }
+            LOG.debug("Writing the claim {} again", claimTable, e);
+         }
+      }
+   }
+
+   /**
+    * Writes the heartbeat, on a connection of its own.
+    *
+    * @return false if the reserved row does not hold the expected heartbeat
+    */
+   private boolean writeHeartbeat(String claimTable, long expected, long now) throws SQLException
+   {
+      try (Connection connection = connect(lockDataSource);
+           PreparedStatement update = connection.prepareStatement("UPDATE " + claimTable + " SET "
+              + table.dataColumnName() + " = ?, " + table.timestampColumnName() + " = ? WHERE " + table.idColumnName()
+              + " = ? AND " + table.timestampColumnName() + " = ?"))
       {
          update.setBytes(1, node.getBytes(StandardCharsets.UTF_8));
          update.setLong(2, now);
@@ -517,14 +632,20 @@ class ISPNLockUpgrade
          {
             return false;
          }
+         heartbeat = now;
+         return true;
       }
-      catch (SQLException e)
-      {
-         LOG.debug("The claim {} is gone", claimTable, e);
-         return false;
-      }
-      heartbeat = now;
-      return true;
+   }
+
+   /**
+    * Upgrades once the connection of the caller is back in the pool: the upgrade takes its own, and a pool may have one
+    * left only.
+    */
+   private boolean upgrade(Connection claiming, String claimTable)
+      throws SQLException, RepositoryException, RepositoryConfigurationException
+   {
+      claiming.close();
+      return upgrade(claimTable);
    }
 
    /**
@@ -543,11 +664,21 @@ class ISPNLockUpgrade
          if (i >= lockedNodes.size())
          {
             // A node that lost the claim right before this drop has released every batch: the node that took the claim
-            // over meanwhile reads the claim table gone and stops, so the drop needs no condition on the claim
+            // over meanwhile reads the claim table gone and stops, so the drop needs no condition on the claim. When
+            // that node drops the claim table first, this drop fails and this node defers to it
             try (Connection connection = connect(lockDataSource);
                  Statement statement = connection.createStatement())
             {
                statement.executeUpdate("DROP TABLE " + claimTable);
+            }
+            catch (SQLException e)
+            {
+               if (isStillThere(claimTable, e))
+               {
+                  throw e;
+               }
+               LOG.debug("The claim table {} was dropped by another node", claimTable, e);
+               break;
             }
             LOG.info("Upgraded the lock store of the workspace {}: the locks of {} nodes released, the table {} dropped",
                workspace.getUniqueName(), released, claimTable);
@@ -570,14 +701,50 @@ class ISPNLockUpgrade
     */
    private Set<String> getNodesLockedInTheNewStore() throws SQLException
    {
+      // Named first: the name takes a connection of its own
+      String lockTable = tables.getTableName("L");
       try (Connection connection = connect(lockDataSource))
       {
-         if (!tableExists(connection, tables.getTableName("L")))
+         if (!tableExists(connection, lockTable))
          {
             return Set.of();
          }
       }
       return tables.getLockedNodesIds();
+   }
+
+   /**
+    * Whether the claim table is still there after a statement on it failed, looked up on a new connection; a lookup
+    * that fails too keeps the error of the statement.
+    */
+   private boolean isStillThere(String claimTable, SQLException failure) throws SQLException
+   {
+      try (Connection connection = connect(lockDataSource))
+      {
+         return tableExists(connection, claimTable);
+      }
+      catch (SQLException e)
+      {
+         failure.addSuppressed(e);
+         throw failure;
+      }
+   }
+
+   /**
+    * Whether a table exists, looked up after a statement on it failed; a lookup that fails too keeps the error of the
+    * statement.
+    */
+   private static boolean existsAfter(Connection connection, String table, SQLException failure) throws SQLException
+   {
+      try
+      {
+         return tableExists(connection, table);
+      }
+      catch (SQLException e)
+      {
+         failure.addSuppressed(e);
+         throw failure;
+      }
    }
 
    /**
@@ -649,10 +816,7 @@ class ISPNLockUpgrade
     */
    private boolean holdsClaim(String claimTable) throws SQLException
    {
-      try (Connection connection = connect(lockDataSource))
-      {
-         return beat(connection, claimTable, heartbeat);
-      }
+      return beat(claimTable, heartbeat);
    }
 
    /**

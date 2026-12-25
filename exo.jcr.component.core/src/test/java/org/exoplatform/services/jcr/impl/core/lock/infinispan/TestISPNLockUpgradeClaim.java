@@ -39,6 +39,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.Callable;
@@ -78,8 +79,9 @@ import org.junit.rules.Timeout;
 /**
  * The claim of the upgrade of a lock store between nodes that start together, each one an upgrade on the same
  * database: the rename of the old table that one node wins, the claim left without its reserved row, the takeover of a
- * stale claim that one node wins, the claimer replaced by another node, and the old table left beside a claim. On
- * HSQLDB here, and on the engines of the integration tests that extend it.
+ * stale claim that one node wins, the claimer replaced by another node, and the old table left beside a claim; and the
+ * steps of one node that fall between two steps of another. On HSQLDB here, and on the engines of the integration tests
+ * that extend it.
  */
 public class TestISPNLockUpgradeClaim
 {
@@ -549,6 +551,695 @@ public class TestISPNLockUpgradeClaim
 
       assertEquals(List.of(), releases);
       assertFalse(tableExists(claimTable));
+   }
+
+   @Test
+   public void testARenameBeforeTheReadOfTheCheckBeforeTheUpgradeDoesNotStopTheStart() throws Exception
+   {
+      execute("CREATE TABLE " + lockTable + legacyTable);
+
+      assertWaitsForTheOtherNode(claimedBeforeTheRead(1));
+   }
+
+   @Test
+   public void testARenameBeforeTheReadOfTheOldTableWaitsForTheOtherNode() throws Exception
+   {
+      execute("CREATE TABLE " + lockTable + legacyTable);
+
+      assertWaitsForTheOtherNode(claimedBeforeTheRead(2));
+   }
+
+   @Test
+   public void testARenameBetweenTheTwoLookupsWaitsForTheOtherNode() throws Exception
+   {
+      execute("CREATE TABLE " + lockTable + legacyTable);
+
+      assertWaitsForTheOtherNode(claimedBetweenTheTwoLookups());
+   }
+
+   @Test
+   public void testAReadThatFailsOnTheRenameAndMeetsTheNewStoreDoesNotStopTheStart() throws Exception
+   {
+      execute("CREATE TABLE " + lockTable + legacyTable);
+      AtomicBoolean met = new AtomicBoolean();
+      // Another node claims the upgrade before the read, then ends it and creates the new store under the same name
+      // before this node looks the table up again
+      DataSource meeting = intercepting("SELECT * FROM " + lockTable, (select, method, args) -> {
+         if (!met.compareAndSet(false, true))
+         {
+            return invoke(select, method, args);
+         }
+         claimTheOldTable();
+         try
+         {
+            return invoke(select, method, args);
+         }
+         finally
+         {
+            execute("DROP TABLE " + claimTable);
+            createNewStoreLocking("node2", new AtomicBoolean());
+         }
+      });
+
+      assertFalse(upgrade(meeting).run());
+
+      assertTrue(met.get());
+      assertEquals(List.of(), releases);
+   }
+
+   @Test
+   public void testAFailedReadOfTheOldTableStopsTheStart() throws Exception
+   {
+      execute("CREATE TABLE " + lockTable + legacyTable);
+      SQLException refusal = new SQLException("The read of the old table is refused");
+      DataSource failing = intercepting("SELECT * FROM " + lockTable, (select, method, args) -> {
+         throw refusal;
+      });
+
+      RepositoryException failure = assertThrows(RepositoryException.class, () -> upgrade(failing).run());
+
+      assertSame(refusal, failure.getCause());
+      assertTrue(tableExists(lockTable));
+      assertFalse(tableExists(claimTable));
+      assertEquals(List.of(), releases);
+   }
+
+   @Test
+   public void testAClaimTableDroppedByTheNodeThatTookItOverDoesNotStopTheStart() throws Exception
+   {
+      execute("CREATE TABLE " + lockTable + legacyTable);
+      AtomicBoolean takenOver = new AtomicBoolean();
+      // The node stalls before its drop long enough for another node to take the claim over and end the upgrade
+      DataSource stalled = intercepting("DROP TABLE " + claimTable, (drop, method, args) -> {
+         takenOver.set(upgrade(dataSource, 0L).run());
+         return invoke(drop, method, args);
+      });
+
+      assertFalse(upgrade(stalled).run());
+
+      assertTrue(takenOver.get());
+      assertEquals(List.of(List.of("node1", "node2"), List.of("node1", "node2")), releases);
+      assertFalse(tableExists(claimTable));
+   }
+
+   @Test
+   public void testAFailedDropOfTheClaimTableStopsTheUpgrade() throws Exception
+   {
+      execute("CREATE TABLE " + lockTable + legacyTable);
+      SQLException refusal = new SQLException("The drop of the claim table is refused");
+      DataSource failing = intercepting("DROP TABLE " + claimTable, (drop, method, args) -> {
+         throw refusal;
+      });
+
+      Future<Boolean> upgraded = executor.submit(upgrade(failing)::run);
+
+      ExecutionException failure = assertThrows(ExecutionException.class, () -> upgraded.get(30, TimeUnit.SECONDS));
+      assertSame(refusal, failure.getCause().getCause());
+      assertTrue(tableExists(claimTable));
+      assertEquals(List.of(List.of("node1", "node2")), releases);
+   }
+
+   @Test
+   public void testAFailedLookupAfterAFailedReadKeepsTheErrorOfTheRead() throws Exception
+   {
+      execute("CREATE TABLE " + lockTable + legacyTable);
+      SQLException refusal = new SQLException("The read of the old table is refused");
+      AtomicBoolean refused = new AtomicBoolean();
+      DataSource failing = failingMetadata(intercepting("SELECT * FROM " + lockTable, (select, method, args) -> {
+         refused.set(true);
+         throw refusal;
+      }), refused);
+
+      RepositoryException failure = assertThrows(RepositoryException.class, () -> upgrade(failing).run());
+
+      assertSame(refusal, failure.getCause());
+      assertEquals(1, refusal.getSuppressed().length);
+   }
+
+   @Test
+   public void testAFailedLookupAfterAFailedDropKeepsTheErrorOfTheDrop() throws Exception
+   {
+      execute("CREATE TABLE " + lockTable + legacyTable);
+      SQLException refusal = new SQLException("The drop of the claim table is refused");
+      AtomicBoolean refused = new AtomicBoolean();
+      DataSource failing = failingMetadata(intercepting("DROP TABLE " + claimTable, (drop, method, args) -> {
+         refused.set(true);
+         throw refusal;
+      }), refused);
+
+      RepositoryException failure = assertThrows(RepositoryException.class, () -> upgrade(failing).run());
+
+      assertSame(refusal, failure.getCause());
+      assertEquals(1, refusal.getSuppressed().length);
+      assertTrue(tableExists(claimTable));
+   }
+
+   @Test
+   public void testANodeStalledUntilAnotherUpgradedTheStoreKeepsTheNewStore() throws Exception
+   {
+      execute("CREATE TABLE " + lockTable + legacyTable);
+      // The node stalls between its read of the old table and its rename, until another node upgraded that table and
+      // created the new store under its name
+      DataSource stalled = onStatement("ALTER TABLE " + lockTable, () -> {
+         try
+         {
+            assertTrue(upgrade(dataSource).run());
+            createNewStoreLocking("node2", new AtomicBoolean());
+         }
+         catch (RepositoryException e)
+         {
+            throw new IllegalStateException(e);
+         }
+      });
+
+      assertFalse(upgrade(stalled).run());
+
+      assertEquals(List.of(List.of("node1", "node2")), releases);
+      assertTheNewStoreIsKept();
+   }
+
+   @Test
+   public void testANewStoreLeftUnderTheClaimNameGetsItsNameBack() throws Exception
+   {
+      // A node renamed the new store to the claim table and stopped there
+      createNewStoreLocking("node2", new AtomicBoolean());
+      rename(lockTable, claimTable);
+
+      assertFalse(upgrade(dataSource).run());
+
+      assertEquals(List.of(), releases);
+      assertTheNewStoreIsKept();
+   }
+
+   @Test
+   public void testANewStoreGivenItsNameBackByAnotherNodeDoesNotStopTheStart() throws Exception
+   {
+      createNewStoreLocking("node2", new AtomicBoolean());
+      rename(lockTable, claimTable);
+      // Another node gives the store its name back right before this one does
+      DataSource late = onStatement("ALTER TABLE " + claimTable, () -> rename(claimTable, lockTable));
+
+      assertFalse(upgrade(late).run());
+
+      assertTheNewStoreIsKept();
+   }
+
+   @Test
+   public void testANewStoreWhoseNameIsTakenAgainStopsTheStart() throws Exception
+   {
+      // The new store is under the claim name, and another node created its own store under its name meanwhile
+      createNewStoreLocking("node2", new AtomicBoolean());
+      rename(lockTable, claimTable);
+      createNewStoreLocking("node1", new AtomicBoolean());
+
+      Future<Boolean> upgraded = executor.submit(upgrade(dataSource)::run);
+
+      ExecutionException failure = assertThrows(ExecutionException.class, () -> upgraded.get(30, TimeUnit.SECONDS));
+      assertTrue(String.valueOf(failure.getCause()), failure.getCause() instanceof RepositoryException);
+      // The error names the two tables and says what to do with them
+      String message = failure.getCause().getMessage();
+      assertTrue(message, message.contains("the table " + claimTable + " holds it"));
+      assertTrue(message, message.contains("a table " + lockTable + " was created"));
+      assertTrue(message, message.contains("Stop all the nodes of the cluster"));
+      assertTrue(message, message.contains("has the column " + table.segmentColumnName() + " ("));
+      assertTrue(tableExists(claimTable));
+      assertTrue(tableExists(lockTable));
+      assertEquals(List.of(), releases);
+   }
+
+   @Test
+   public void testARenameBackThatIsRefusedStopsTheStartWithItsError() throws Exception
+   {
+      createNewStoreLocking("node2", new AtomicBoolean());
+      rename(lockTable, claimTable);
+      SQLException refusal = new SQLException("The rename is refused");
+      DataSource refusing = intercepting("ALTER TABLE " + claimTable, (alter, method, args) -> {
+         throw refusal;
+      });
+
+      RepositoryException failure = assertThrows(RepositoryException.class, () -> upgrade(refusing).run());
+
+      assertSame(refusal, failure.getCause());
+      // The name is free: the error does not ask for anything to be done with the tables
+      assertFalse(failure.getMessage(), failure.getMessage().contains("Stop all the nodes"));
+      assertTrue(tableExists(claimTable));
+      assertFalse(tableExists(lockTable));
+   }
+
+   @Test
+   public void testAHeartbeatThatCannotBeWrittenStopsTheStart() throws Exception
+   {
+      execute("CREATE TABLE " + lockTable + legacyTable);
+      SQLException refusal = new SQLException("The heartbeat is refused");
+
+      assertStopsWith(refusal, upgrade(refusingTheHeartbeat(refusal)));
+
+      assertEquals(List.of(), releases);
+      assertTrue(tableExists(claimTable));
+   }
+
+   @Test
+   public void testATakeoverThatCannotBeWrittenStopsTheStart() throws Exception
+   {
+      execute("CREATE TABLE " + claimTable + legacyTable);
+      claim(System.currentTimeMillis() - STALE_AFTER);
+      SQLException refusal = new SQLException("The heartbeat is refused");
+
+      assertStopsWith(refusal, upgrade(refusingTheHeartbeat(refusal)));
+
+      assertEquals(List.of(), releases);
+   }
+
+   @Test
+   public void testAHeartbeatThatFailsOnceIsWrittenAgain() throws Exception
+   {
+      execute("CREATE TABLE " + lockTable + legacyTable);
+      AtomicBoolean failed = new AtomicBoolean();
+
+      boolean upgraded = upgrade(onTheFirstHeartbeat(failed, () -> {
+         throw new SQLException("The heartbeat fails once");
+      })).run();
+
+      assertTrue(upgraded);
+      assertTrue(failed.get());
+      assertEquals(List.of(List.of("node1", "node2")), releases);
+      assertFalse(tableExists(claimTable));
+   }
+
+   @Test
+   public void testAHeartbeatWhoseConnectionIsLostIsWrittenOnAnotherOne() throws Exception
+   {
+      execute("CREATE TABLE " + lockTable + legacyTable);
+      AtomicBoolean lost = new AtomicBoolean();
+
+      boolean upgraded = upgrade(losingTheConnectionOfTheFirstHeartbeat(lost)).run();
+
+      assertTrue(upgraded);
+      assertTrue(lost.get());
+      assertEquals(List.of(List.of("node1", "node2")), releases);
+      assertFalse(tableExists(claimTable));
+   }
+
+   /**
+    * The data source, on which the connection of the first write of the heartbeat is lost at that write: nothing but
+    * its close answers on it any more.
+    */
+   private DataSource losingTheConnectionOfTheFirstHeartbeat(AtomicBoolean lost)
+   {
+      return proxy(DataSource.class, dataSource, (target, method, args) -> {
+         Object result = invoke(target, method, args);
+         if (!method.getName().equals("getConnection"))
+         {
+            return result;
+         }
+         AtomicBoolean broken = new AtomicBoolean();
+         return proxy(Connection.class, (Connection) result, (connection, connectionMethod, connectionArgs) -> {
+            if (broken.get() && !connectionMethod.getName().matches("close|isClosed"))
+            {
+               throw new SQLException("The connection is lost");
+            }
+            Object connectionResult = invoke(connection, connectionMethod, connectionArgs);
+            if (!connectionMethod.getName().equals("prepareStatement")
+               || !((String) connectionArgs[0]).startsWith("UPDATE " + claimTable) || !lost.compareAndSet(false, true))
+            {
+               return connectionResult;
+            }
+            Handler<PreparedStatement> write = (update, updateMethod, updateArgs) -> {
+               if (updateMethod.getName().equals("executeUpdate"))
+               {
+                  broken.set(true);
+                  throw new SQLException("The connection is lost");
+               }
+               return invoke(update, updateMethod, updateArgs);
+            };
+            return proxy(PreparedStatement.class, (PreparedStatement) connectionResult, write);
+         });
+      });
+   }
+
+   @Test
+   public void testAHeartbeatThatFindsTheClaimTableDroppedDefers() throws Exception
+   {
+      execute("CREATE TABLE " + lockTable + legacyTable);
+      AtomicBoolean dropped = new AtomicBoolean();
+
+      // Another node ends the upgrade right before the heartbeat of this one
+      boolean upgraded = upgrade(onTheFirstHeartbeat(dropped, () -> execute("DROP TABLE " + claimTable))).run();
+
+      assertFalse(upgraded);
+      assertTrue(dropped.get());
+      assertEquals(List.of(), releases);
+   }
+
+   @Test
+   public void testAHeartbeatThatFailsWhenAnotherNodeTookTheClaimDefers() throws Exception
+   {
+      execute("CREATE TABLE " + lockTable + legacyTable);
+      // Another node takes the claim over right before the heartbeat of this one, which fails: written again, it finds
+      // the claim taken, and this node waits for the other one until it is stopped
+      DataSource taken = onTheFirstHeartbeat(new AtomicBoolean(), () -> {
+         heartbeat(System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(1));
+         throw new SQLException("The heartbeat fails once");
+      });
+      ISPNLockUpgrade upgrade = new ISPNLockUpgrade(workspace, taken, dataSource, table, this::release, () -> true,
+         STALE_AFTER, POLL_INTERVAL, ISPNLockUpgrade.BATCH_SIZE);
+
+      RepositoryException failure = assertThrows(RepositoryException.class, upgrade::run);
+
+      assertTrue(failure.getMessage(), failure.getMessage().contains("stopped"));
+      assertEquals(List.of(), releases);
+      assertTrue(tableExists(claimTable));
+   }
+
+   @Test
+   public void testAStopRequestEndsRepeatedTakeovers() throws Exception
+   {
+      execute("CREATE TABLE " + claimTable + legacyTable);
+      claim(System.currentTimeMillis() - STALE_AFTER);
+      AtomicInteger takeovers = new AtomicInteger();
+      // Each takeover writes no row, while the claim stays stale
+      DataSource refused = onPreparedStatement(dataSource, "UPDATE " + claimTable, (update, method, args) -> {
+         if (!method.getName().equals("executeUpdate"))
+         {
+            return invoke(update, method, args);
+         }
+         takeovers.incrementAndGet();
+         return 0;
+      });
+      ISPNLockUpgrade upgrade = new ISPNLockUpgrade(workspace, refused, dataSource, table, this::release,
+         () -> takeovers.get() >= 3, STALE_AFTER, POLL_INTERVAL, ISPNLockUpgrade.BATCH_SIZE);
+
+      Future<Boolean> upgraded = executor.submit(upgrade::run);
+
+      ExecutionException failure = assertThrows(ExecutionException.class, () -> upgraded.get(10, TimeUnit.SECONDS));
+      assertTrue(failure.getCause().getMessage(), failure.getCause().getMessage().contains("stopped"));
+      assertEquals(3, takeovers.get());
+      assertEquals(List.of(), releases);
+   }
+
+   private void assertStopsWith(SQLException refusal, ISPNLockUpgrade upgrade)
+   {
+      Future<Boolean> upgraded = executor.submit(upgrade::run);
+
+      ExecutionException failure = assertThrows(ExecutionException.class, () -> upgraded.get(30, TimeUnit.SECONDS));
+      assertSame(refusal, failure.getCause().getCause());
+   }
+
+   /**
+    * The data source, on which each write of the heartbeat fails.
+    */
+   private DataSource refusingTheHeartbeat(SQLException refusal)
+   {
+      return onPreparedStatement(dataSource, "UPDATE " + claimTable, (update, method, args) -> {
+         if (!method.getName().equals("executeUpdate"))
+         {
+            return invoke(update, method, args);
+         }
+         throw refusal;
+      });
+   }
+
+   private interface Step
+   {
+      void run() throws SQLException;
+   }
+
+   /**
+    * The data source, on which the step runs right before the first write of the heartbeat.
+    */
+   private DataSource onTheFirstHeartbeat(AtomicBoolean run, Step step)
+   {
+      return onPreparedStatement(dataSource, "UPDATE " + claimTable, (update, method, args) -> {
+         if (method.getName().equals("executeUpdate") && run.compareAndSet(false, true))
+         {
+            step.run();
+         }
+         return invoke(update, method, args);
+      });
+   }
+
+   @Test
+   public void testATableCheckThatGetsNoConnectionSaysSo() throws Exception
+   {
+      createNewStoreLocking("node2", new AtomicBoolean());
+      SQLException refusal = new SQLException("No connection is left");
+      AtomicInteger taken = new AtomicInteger();
+      // The name of the table takes the first connection, the lookup the second one
+      DataSource one = proxy(DataSource.class, dataSource, (target, method, args) -> {
+         if (method.getName().equals("getConnection") && taken.incrementAndGet() > 1)
+         {
+            throw refusal;
+         }
+         return invoke(target, method, args);
+      });
+      ISPNLockTableHandler handler = new ISPNLockTableHandler(workspace, one, table);
+
+      assertSame(refusal, assertThrows(SQLException.class, handler::tableExists));
+   }
+
+   @Test
+   public void testTheUpgradeHoldsOneConnectionAtATime() throws Exception
+   {
+      execute("CREATE TABLE " + lockTable + legacyTable);
+      DataSource one = oneAtATime(dataSource);
+
+      boolean upgraded = new ISPNLockUpgrade(workspace, one, one, table, nodes -> {
+         releases.add(List.copyOf(nodes));
+         // A node already started creates the new store, which the next batch reads
+         createNewStoreLocking("node2", new AtomicBoolean());
+         return nodes.size();
+      }, STALE_AFTER, POLL_INTERVAL, 1).run();
+
+      assertTrue(upgraded);
+      assertEquals(List.of(List.of("node1")), releases);
+   }
+
+   @Test
+   public void testATakeoverHoldsOneConnectionAtATime() throws Exception
+   {
+      execute("CREATE TABLE " + claimTable + legacyTable);
+      claim(System.currentTimeMillis() - STALE_AFTER);
+      DataSource one = oneAtATime(dataSource);
+
+      assertTrue(new ISPNLockUpgrade(workspace, one, one, table, this::release, STALE_AFTER, POLL_INTERVAL).run());
+
+      assertEquals(List.of(List.of("node1", "node2")), releases);
+   }
+
+   @Test
+   public void testTheLockTableHandlerHoldsOneConnectionAtATime() throws Exception
+   {
+      createNewStoreLocking("node2", new AtomicBoolean());
+      ISPNLockTableHandler handler = new ISPNLockTableHandler(workspace, oneAtATime(dataSource), table);
+
+      assertTrue(handler.tableExists());
+      assertEquals(Set.of("node2"), handler.getLockedNodesIds());
+      handler.removeLockedNode("node2");
+      handler.cleanLocks();
+
+      assertEquals(0, count("SELECT COUNT(*) FROM " + lockTable));
+   }
+
+   private void assertTheNewStoreIsKept() throws SQLException
+   {
+      assertFalse(tableExists(claimTable));
+      assertEquals(1, count("SELECT COUNT(*) FROM " + lockTable + " WHERE id = 'node2' AND segment_id = 0"));
+   }
+
+   private void rename(String name, String newName)
+   {
+      try
+      {
+         execute("ALTER TABLE " + name + " RENAME TO " + newName);
+      }
+      catch (SQLException e)
+      {
+         throw new IllegalStateException(e);
+      }
+   }
+
+   /**
+    * The data source, which, once the flag is set, fails each read of the database metadata.
+    */
+   private static DataSource failingMetadata(DataSource source, AtomicBoolean active)
+   {
+      return proxy(DataSource.class, source, (target, method, args) -> {
+         Object result = invoke(target, method, args);
+         if (!method.getName().equals("getConnection"))
+         {
+            return result;
+         }
+         return proxy(Connection.class, (Connection) result, (connection, connectionMethod, connectionArgs) -> {
+            if (active.get() && connectionMethod.getName().equals("getMetaData"))
+            {
+               throw new SQLException("The database metadata cannot be read");
+            }
+            return invoke(connection, connectionMethod, connectionArgs);
+         });
+      });
+   }
+
+   /**
+    * The data source, which, as a pool of one, has no connection to give while one is held.
+    */
+   private static DataSource oneAtATime(DataSource source)
+   {
+      AtomicBoolean held = new AtomicBoolean();
+      return proxy(DataSource.class, source, (target, method, args) -> {
+         if (!method.getName().equals("getConnection"))
+         {
+            return invoke(target, method, args);
+         }
+         if (!held.compareAndSet(false, true))
+         {
+            throw new SQLException("A connection is held already");
+         }
+         return proxy(Connection.class, (Connection) invoke(target, method, args),
+            (connection, connectionMethod, connectionArgs) -> {
+               if (connectionMethod.getName().equals("close") && !connection.isClosed())
+               {
+                  held.set(false);
+               }
+               return invoke(connection, connectionMethod, connectionArgs);
+            });
+      });
+   }
+
+   /**
+    * Runs a node on the data source, another node claiming the upgrade at some point of its run: the node waits for
+    * that upgrade, which the other node ends once this one waits, and then starts without upgrading anything.
+    */
+   private void assertWaitsForTheOtherNode(DataSource lockDataSource) throws Exception
+   {
+      AtomicInteger waits = new AtomicInteger();
+      ISPNLockUpgrade upgrade = new ISPNLockUpgrade(workspace, lockDataSource, dataSource, table, this::release, () -> {
+         if (waits.getAndIncrement() == 0)
+         {
+            endTheOtherNodesUpgrade();
+         }
+         return false;
+      }, STALE_AFTER, POLL_INTERVAL, ISPNLockUpgrade.BATCH_SIZE);
+
+      Future<Boolean> upgraded = executor.submit(upgrade::run);
+
+      assertFalse(upgraded.get(30, TimeUnit.SECONDS));
+      assertEquals("The node starts only once the other node ended the upgrade", 1, waits.get());
+      assertEquals(List.of(), releases);
+      assertFalse(tableExists(claimTable));
+   }
+
+   /**
+    * Another node claims the upgrade: it renames the old table to the claim table and adds its reserved row.
+    */
+   private void claimTheOldTable()
+   {
+      try
+      {
+         execute("ALTER TABLE " + lockTable + " RENAME TO " + claimTable);
+         claim(System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(1));
+      }
+      catch (SQLException e)
+      {
+         throw new IllegalStateException(e);
+      }
+   }
+
+   private void endTheOtherNodesUpgrade()
+   {
+      try
+      {
+         execute("DROP TABLE " + claimTable);
+      }
+      catch (SQLException e)
+      {
+         throw new IllegalStateException(e);
+      }
+   }
+
+   /**
+    * The data source, on which another node claims the upgrade right before the read of the old table of the given
+    * rank.
+    */
+   private DataSource claimedBeforeTheRead(int rank)
+   {
+      AtomicInteger reads = new AtomicInteger();
+      return intercepting("SELECT * FROM " + lockTable, (select, method, args) -> {
+         if (reads.incrementAndGet() == rank)
+         {
+            claimTheOldTable();
+         }
+         return invoke(select, method, args);
+      });
+   }
+
+   /**
+    * The data source, on which another node claims the upgrade after a node looked the claim table up and right before
+    * it looks the old table up.
+    */
+   private DataSource claimedBetweenTheTwoLookups()
+   {
+      AtomicBoolean claimLookedUp = new AtomicBoolean();
+      AtomicBoolean claimed = new AtomicBoolean();
+      return proxy(DataSource.class, dataSource, (target, method, args) -> {
+         Object result = invoke(target, method, args);
+         if (!method.getName().equals("getConnection"))
+         {
+            return result;
+         }
+         return proxy(Connection.class, (Connection) result, (connection, connectionMethod, connectionArgs) -> {
+            Object connectionResult = invoke(connection, connectionMethod, connectionArgs);
+            if (!connectionMethod.getName().equals("getMetaData"))
+            {
+               return connectionResult;
+            }
+            return proxy(DatabaseMetaData.class, (DatabaseMetaData) connectionResult,
+               (metaData, metaDataMethod, metaDataArgs) -> {
+                  if (metaDataMethod.getName().equals("getTables"))
+                  {
+                     String lookedUp = ((String) metaDataArgs[2]).replace(metaData.getSearchStringEscape(), "");
+                     if (claimTable.substring(1, claimTable.length() - 1).equalsIgnoreCase(lookedUp))
+                     {
+                        claimLookedUp.set(true);
+                     }
+                     else if (lockTable.substring(1, lockTable.length() - 1).equalsIgnoreCase(lookedUp)
+                        && claimLookedUp.get() && claimed.compareAndSet(false, true))
+                     {
+                        claimTheOldTable();
+                     }
+                  }
+                  return invoke(metaData, metaDataMethod, metaDataArgs);
+               });
+         });
+      });
+   }
+
+   /**
+    * The data source, whose statements that start with the given text are executed through the handler.
+    */
+   private DataSource intercepting(String statement, Handler<Statement> handler)
+   {
+      return proxy(DataSource.class, dataSource, (target, method, args) -> {
+         Object result = invoke(target, method, args);
+         if (!method.getName().equals("getConnection"))
+         {
+            return result;
+         }
+         return proxy(Connection.class, (Connection) result, (connection, connectionMethod, connectionArgs) -> {
+            Object connectionResult = invoke(connection, connectionMethod, connectionArgs);
+            if (!connectionMethod.getName().equals("createStatement"))
+            {
+               return connectionResult;
+            }
+            return proxy(Statement.class, (Statement) connectionResult, (sql, sqlMethod, sqlArgs) -> {
+               if (sqlMethod.getName().startsWith("execute") && sqlArgs != null
+                  && ((String) sqlArgs[0]).startsWith(statement))
+               {
+                  return handler.invoke(sql, sqlMethod, sqlArgs);
+               }
+               return invoke(sql, sqlMethod, sqlArgs);
+            });
+         });
+      });
    }
 
    @Test
