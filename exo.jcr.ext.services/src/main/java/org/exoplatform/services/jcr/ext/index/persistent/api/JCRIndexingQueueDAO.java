@@ -24,7 +24,17 @@ import org.exoplatform.services.jcr.ext.index.persistent.entity.JCRIndexQueueEnt
 
 public interface JCRIndexingQueueDAO extends GenericDAO<JCRIndexQueueEntity, Long> {
 
-  List<JCRIndexQueueEntity> findAllOperationNotExecutedByClusterNode(int offset, int limit, String clusterNodeName);
+  /**
+   * @param offset the number of operations skipped
+   * @param limit the maximum number of operations returned
+   * @param clusterNodeName a cluster node
+   * @param afterId only the operations whose id is greater are read
+   * @return the operations the cluster node did not execute, oldest first
+   */
+  List<JCRIndexQueueEntity> findAllOperationNotExecutedByClusterNode(int offset,
+                                                                     int limit,
+                                                                     String clusterNodeName,
+                                                                     long afterId);
 
   List<JCRIndexQueueEntity> findAllOperationExecutedByClusterNode(String oldClusterNodeName,
                                                                   String clusterNodeName,
@@ -36,10 +46,24 @@ public interface JCRIndexingQueueDAO extends GenericDAO<JCRIndexQueueEntity, Lon
 
   /**
    * @param clusterNodeName a cluster node
-   * @return the lowest id of the operations the cluster node did not execute,
-   *         or null when it executed them all
+   * @param afterId only the operations whose id is greater are read
+   * @return the lowest id, greater than the given one, of the operations the
+   *         cluster node did not execute, or null when it executed them all
    */
-  Long findLowestOperationIdNotExecutedByClusterNode(String clusterNodeName);
+  Long findLowestOperationIdNotExecutedByClusterNode(String clusterNodeName, long afterId);
+
+  /**
+   * @return the greatest id of the queue's operations, or null when the queue
+   *         is empty
+   */
+  Long findGreatestId();
+
+  /**
+   * @param before a time
+   * @return the greatest id of the operations queued before that time, or null
+   *         when there is none
+   */
+  Long findGreatestIdQueuedBefore(Calendar before);
 
   /**
    * @param workspace the workspace of the operations

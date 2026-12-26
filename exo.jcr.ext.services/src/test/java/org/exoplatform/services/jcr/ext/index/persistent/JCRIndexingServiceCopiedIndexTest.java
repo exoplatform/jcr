@@ -313,7 +313,7 @@ public class JCRIndexingServiceCopiedIndexTest extends BaseStandaloneTest {
     int offset = 0;
     List<JCRIndexQueueEntity> page;
     do {
-      page = indexingQueueDAO.findAllOperationNotExecutedByClusterNode(offset, 100, THIS_NODE);
+      page = indexingQueueDAO.findAllOperationNotExecutedByClusterNode(offset, 100, THIS_NODE, 0);
       ids.addAll(page.stream()
                      .filter(entity -> workspace.equals(entity.getWorkspace()))
                      .map(JCRIndexQueueEntity::getId)
