@@ -64,6 +64,12 @@ public class IndexRecoveryImpl implements IndexRecovery, TopologyChangeListener
    public static final int BUFFER_SIZE = 1024 * 1024;
 
    /**
+    * Why a node whose index is being built gives no copy of it.
+    */
+   private static final String UNFINISHED_INDEX =
+      "The indexes of this node aren't finished, it can't give a copy of them";
+
+   /**
     * The service for executing commands on all nodes of cluster.
     */
    protected final RPCService rpcService;
@@ -127,9 +133,10 @@ public class IndexRecoveryImpl implements IndexRecovery, TopologyChangeListener
    protected Boolean isResponsibleToSetIndexOnline = false;
 
    /**
-    * Indicates whether current node is in online or offline mode
+    * Indicates that no remote call has switched the index off. An index that is
+    * offline while this is set isn't a finished one: it is being built
     */
-   protected Boolean isOnline = true;
+   protected volatile Boolean isOnline = true;
 
    protected final SearchManager searchManager;
 
@@ -156,9 +163,7 @@ public class IndexRecoveryImpl implements IndexRecovery, TopologyChangeListener
 
          public Serializable execute(Serializable[] args) throws Throwable
          {
-            boolean isOnline = (Boolean)args[0];
-            searchManager.setOnline(isOnline, false, false);
-            IndexRecoveryImpl.this.isOnline = isOnline;
+            switchIndex((Boolean)args[0]);
             return null;
          }
       });
@@ -240,6 +245,11 @@ public class IndexRecoveryImpl implements IndexRecovery, TopologyChangeListener
         }
   
         public Serializable execute(Serializable[] args) throws Throwable {
+          if (!searchManager.isOnline() && IndexRecoveryImpl.this.isOnline) {
+            log.info("No copy of the indexes of the workspace {} is given, they aren't finished on this node",
+                     searchManager.getWsId());
+            throw new IllegalStateException(UNFINISHED_INDEX);
+          }
           copiesBeingPrepared.incrementAndGet();
           try {
             flushBeforeCopy();
@@ -362,6 +372,49 @@ public class IndexRecoveryImpl implements IndexRecovery, TopologyChangeListener
    }
 
    /**
+    * Switches the index off for a copy, or on again after it. One switch at a
+    * time: a switch off waits for a switch on in progress, instead of finding the
+    * index still offline and changing nothing
+    */
+   private synchronized void switchIndex(boolean on) throws IOException
+   {
+      if (on)
+      {
+         // Only an index a call has switched off is switched on: one being built,
+         // as on a node that has become the coordinator meanwhile, stays offline
+         if (!isOnline)
+         {
+            searchManager.setOnline(true, false, false);
+            isOnline = true;
+         }
+      }
+      else if (searchManager.isOnline())
+      {
+         // Set before the switch, which a request for a copy sees at once
+         isOnline = false;
+         boolean switched = false;
+         try
+         {
+            searchManager.setOnline(false, false, false);
+            switched = true;
+         }
+         finally
+         {
+            if (!switched)
+            {
+               isOnline = true;
+            }
+         }
+      }
+      else if (isOnline)
+      {
+         // Offline and switched off by no call: the index is being built. With the
+         // rsync strategy, nothing else would refuse the copy of its unfinished folder
+         throw new IllegalStateException(UNFINISHED_INDEX);
+      }
+   }
+
+   /**
     * {@inheritDoc}
     */
    @SuppressWarnings("unchecked")
@@ -412,10 +465,12 @@ public class IndexRecoveryImpl implements IndexRecovery, TopologyChangeListener
     */
    public void setIndexOffline() throws RepositoryException
    {
+      boolean switchedOff = false;
       try
       {
          isResponsibleToSetIndexOnline = true;
          rpcService.executeCommandOnCoordinator(changeIndexMode, true, false);
+         switchedOff = true;
       }
       catch (SecurityException e)
       {
@@ -424,6 +479,14 @@ public class IndexRecoveryImpl implements IndexRecovery, TopologyChangeListener
       catch (RPCException e)
       {
          throw new RepositoryException(e);
+      }
+      finally
+      {
+         if (!switchedOff)
+         {
+            // This node has nothing to switch back on, which a new coordinator may then do
+            isResponsibleToSetIndexOnline = false;
+         }
       }
    }
 
@@ -508,7 +571,7 @@ public class IndexRecoveryImpl implements IndexRecovery, TopologyChangeListener
    {
       try
       {
-         return (Boolean)rpcService.executeCommandOnCoordinator(checkIndexReady, true);
+         return Boolean.TRUE.equals(rpcService.executeCommandOnCoordinator(checkIndexReady, true));
       }
       catch (SecurityException e)
       {
@@ -540,6 +603,11 @@ public class IndexRecoveryImpl implements IndexRecovery, TopologyChangeListener
          this.allIndexData = allIndexData;
          if (this.allIndexData) {
            this.filePath = (String) rpcService.executeCommandOnCoordinator(prepareIndexesForCopy, true);
+           if (rpcService.isCoordinator()) {
+             // The coordinator has left: this node has prepared a copy of its own index
+             rpcService.executeCommandOnCoordinator(cleanupIndexesAfterCopy, true, filePath);
+             throw new RPCException("The coordinator has left the cluster while it prepared the copy of its indexes");
+           }
          }
          readNext();
       }
@@ -613,6 +681,12 @@ public class IndexRecoveryImpl implements IndexRecovery, TopologyChangeListener
       private void readNext() throws RPCException {
         if (this.allIndexData) {
           this.buffer = (byte[]) rpcService.executeCommandOnCoordinator(getAllIndexes, true, filePath, fileOffset);
+          if (buffer != null && buffer.length == 0 || buffer == null && fileOffset == 0) {
+            // A copy is never empty. A node that has not prepared it answers an empty piece,
+            // one that is closing answers null, which ends a copy only after a piece
+            throw new RPCException("The coordinator gives nothing of the copy of the indexes " + filePath
+                + ", it doesn't hold it or it is leaving the cluster");
+          }
         } else if (StringUtils.isNotBlank(filePath)) {
           this.buffer = (byte[]) rpcService.executeCommandOnCoordinator(getIndexFile, true, filePath, fileOffset);
         }
@@ -672,7 +746,7 @@ public class IndexRecoveryImpl implements IndexRecovery, TopologyChangeListener
                      // node which was responsible for resuming leave the cluster, so resume component
                      log
                         .error("Node responsible for setting index back online seems to leave the cluster. Setting back online.");
-                     searchManager.setOnline(true, false, false);
+                     switchIndex(true);
                   }
                   catch (SecurityException e1)
                   {

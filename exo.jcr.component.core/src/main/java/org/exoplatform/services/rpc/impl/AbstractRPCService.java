@@ -67,6 +67,7 @@ import java.util.Set;
 import java.util.Vector;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /**
  * This class is a basic implementation of the {@link RPCService}, it is mainly based on the
@@ -128,6 +129,11 @@ public abstract class AbstractRPCService implements RPCService, Startable, Reque
     * The name of the local node, given to the channel the node shares for the stack when the service creates it
     */
    protected static final String NODE_NAME = "exo.cluster.node.name";
+
+   /**
+    * The value of the pause between two requests sent to a coordinator which has not registered the command yet
+    */
+   private static final long UNKNOWN_COMMAND_RETRY_PAUSE = 1000;
    
    /**
     * The configurator used to create the JGroups Channel
@@ -341,7 +347,8 @@ public abstract class AbstractRPCService implements RPCService, Startable, Reque
    /**
     * Executes a command on the coordinator only. This method is equivalent to the other method of the
     * same type but with the default timeout. The command must be registered first otherwise an 
-    * {@link RPCException} will be thrown.
+    * {@link RPCException} will be thrown. When failover is allowed, a synchronous call is sent again to a coordinator which
+    * has not registered the command yet, during the retry timeout: about every second or as soon as the coordinator changes.
     *
     * @param command The command to execute on the coordinator node
     * @param synchronous if true, sets group request mode to org.jgroups.blocks.GroupRequest#GET_ALL,
@@ -356,10 +363,36 @@ public abstract class AbstractRPCService implements RPCService, Startable, Reque
       Serializable... args) throws RPCException
    {
       Address coordinator = this.coordinator;
-      Vector<Address> v = new Vector<Address>(1);
-      v.add(coordinator);
-      List<Object> lResults = excecuteCommand(v, command, synchronous, timeout, args);
-      Object result = lResults == null || lResults.size() == 0 ? null : lResults.get(0);
+      Object result = executeCommandOnMember(coordinator, command, synchronous, timeout, args);
+      if (allowFailover && retryTimeout > 0 && isUnknownCommand(command, result))
+      {
+         // A server registers its commands while it starts: the coordinator may not have this one yet
+         LOG.info("The coordinator has not registered the command {} yet: it is asked again for {} ms at most",
+            command.getId(), retryTimeout);
+         long end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(retryTimeout);
+         while (isUnknownCommand(command, result) && end - System.nanoTime() > 0)
+         {
+            synchronized (topologyChangeLock)
+            {
+               if (coordinator.equals(this.coordinator))
+               {
+                  long left = TimeUnit.NANOSECONDS.toMillis(end - System.nanoTime());
+                  try
+                  {
+                     // A wait of 0 ms would last until a topology change
+                     topologyChangeLock.wait(Math.max(1, Math.min(getUnknownCommandRetryPause(), left)));
+                  }
+                  catch (InterruptedException e)
+                  {
+                     Thread.currentThread().interrupt();
+                     break;
+                  }
+               }
+            }
+            coordinator = this.coordinator;
+            result = executeCommandOnMember(coordinator, command, synchronous, timeout, args);
+         }
+      }
       if (allowFailover && result instanceof MemberHasLeftException)
       {
          // The failover capabilities have been enabled and the coordinator seems to have left
@@ -385,13 +418,48 @@ public abstract class AbstractRPCService implements RPCService, Startable, Reque
          }
          if (LOG.isTraceEnabled())
             LOG.trace("The coordinator has changed, we will automatically retry with the new coordinator");                  
-         return executeCommandOnCoordinator(command, synchronous, timeout, args);
+         return executeCommandOnCoordinatorMain(command, synchronous, timeout, args);
       }
       else if (result instanceof RPCException)
       {
          throw (RPCException)result;
       }
       return result;
+   }
+
+   /**
+    * The longest time, in ms, between two requests sent to a coordinator which has not registered the command yet
+    */
+   protected long getUnknownCommandRetryPause()
+   {
+      return UNKNOWN_COMMAND_RETRY_PAUSE;
+   }
+
+   /**
+    * The text that a member answers to a command it has not registered. The member that asks recognises the answer
+    * by it, whatever the version of the one that answers: its spelling must not change.
+    */
+   private static String unknownCommandMessage(String commandId)
+   {
+      return "Command " + commandId + " unkown, please register your command first";
+   }
+
+   private static boolean isUnknownCommand(RemoteCommand command, Object result)
+   {
+      return result instanceof RPCException
+         && unknownCommandMessage(command.getId()).equals(((RPCException)result).getMessage());
+   }
+
+   /**
+    * Sends a command to one member and gives its reply, <code>null</code> when it gave none.
+    */
+   private Object executeCommandOnMember(Address member, RemoteCommand command, boolean synchronous, long timeout,
+      Serializable... args) throws RPCException
+   {
+      Vector<Address> v = new Vector<Address>(1);
+      v.add(member);
+      List<Object> lResults = excecuteCommand(v, command, synchronous, timeout, args);
+      return lResults == null || lResults.size() == 0 ? null : lResults.get(0);
    }
 
    /**
@@ -506,8 +574,7 @@ public abstract class AbstractRPCService implements RPCService, Startable, Reque
          RemoteCommand command = getCommand(commandId);
          if (command == null)
          {
-            return toReply(new RPCException("Command " + commandId + " unkown, please register your command first"),
-               commandId);
+            return toReply(new RPCException(unknownCommandMessage(commandId)), commandId);
          }
          Object execResult = command.execute(body.getArgs());
          if (LOG.isTraceEnabled())
