@@ -53,7 +53,7 @@ class RedoLog
    /**
     * Default name of the redo log file
     */
-   private static final String REDO_LOG = "redo.log";
+   static final String REDO_LOG = "redo.log";
 
    /**
     * Implements a {@link ActionCollector} that counts all entries and sets

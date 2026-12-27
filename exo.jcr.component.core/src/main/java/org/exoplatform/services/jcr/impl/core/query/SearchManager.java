@@ -328,6 +328,10 @@ public class SearchManager implements Startable, MandatoryItemsPersistenceListen
          ((WorkspacePersistentDataManager)this.itemMgr).addItemPersistenceListener(this);
       }
 
+      // Once per start of the workspace, before a node can ask a copy: a later start of the
+      // index, as after a re-indexing or a suspension, can find a copy being packed
+      IndexRecoveryImpl.removeLeftStates(getIndexDirectory());
+
       if (rpcService == null) {
          this.indexRecovery = null;
       } else {

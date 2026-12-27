@@ -110,9 +110,9 @@ public interface IndexRecovery
 
    /**
     * @return true while this node prepares a copy of its index for another
-    *         node: a file written in the index directory meanwhile can be part
-    *         of the copy, without the index changes applied after the flush
-    *         that starts it
+    *         node, or has its index switched off by a call: a file written in
+    *         the index directory meanwhile can be part of a copy, without the
+    *         index changes that copy lacks
     */
    default boolean isPreparingACopy()
    {

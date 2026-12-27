@@ -51,6 +51,11 @@ class CachingIndexReader extends FilterIndexReader
 {
 
    /**
+    * The file of an index folder which keeps the parents of its documents.
+    */
+   static final String PARENTS_CACHE_FILE = "cache.inSegmentParents";
+
+   /**
     * The logger instance for this class.
     */
    private static final Log          log                 = ExoLogger.getLogger("exo.jcr.component.core.CachingIndexReader");
@@ -415,7 +420,7 @@ class CachingIndexReader extends FilterIndexReader
       /**
        * The {@link #inSegmentParents} is persisted using this filename.
        */
-      private static final String FILE_CACHE_NAME_ARRAY = "cache.inSegmentParents";
+      private static final String FILE_CACHE_NAME_ARRAY = PARENTS_CACHE_FILE;
 
       /**
        * Creates a new initializer with the given <code>reader</code>.

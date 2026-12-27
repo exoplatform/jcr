@@ -75,7 +75,8 @@ public interface JCRIndexingService {
    *          it
    * @param indexDirectory the index's directory
    * @param preparingACopy true while this node prepares a copy of the index for
-   *          another node: the index's marker is not written meanwhile
+   *          another node, or has its index switched off by a call: the index's
+   *          marker is not written meanwhile
    */
   default void registerWorkspaceIndex(String workspaceId, String indexDirectory, BooleanSupplier preparingACopy) {
     // Nothing to mark without a queue

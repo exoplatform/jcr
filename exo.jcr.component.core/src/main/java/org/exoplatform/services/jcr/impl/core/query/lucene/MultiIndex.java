@@ -18,12 +18,14 @@ package org.exoplatform.services.jcr.impl.core.query.lucene;
 
 import org.apache.lucene.document.Document;
 import org.apache.lucene.index.CorruptIndexException;
+import org.apache.lucene.index.IndexCommit;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.MultiReader;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.index.TermDocs;
 import org.apache.lucene.store.Directory;
+import org.apache.lucene.store.FSDirectory;
 
 import org.exoplatform.services.jcr.config.RepositoryConfigurationException;
 import org.exoplatform.services.jcr.dataflow.ItemDataConsumer;
@@ -41,6 +43,10 @@ import org.exoplatform.services.log.Log;
 import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.security.PrivilegedAction;
 import java.security.PrivilegedExceptionAction;
 import java.text.DecimalFormat;
@@ -102,6 +108,17 @@ public class MultiIndex implements IndexerIoModeListener, IndexUpdateMonitorList
     * The logger instance for this class
     */
    private static final Log           LOG                  = ExoLogger.getLogger("exo.jcr.component.core.MultiIndex");
+
+   /**
+    * How many times a file of the root of the index folder is copied while its
+    * copy is empty.
+    */
+   private static final int           EMPTY_FILE_COPIES    = 5;
+
+   /**
+    * The pause before an empty copy is made again, in ms.
+    */
+   private static final long          EMPTY_FILE_PAUSE     = 2;
 
    /**
     * Names of active persistent index directories.
@@ -1721,6 +1738,132 @@ public class MultiIndex implements IndexerIoModeListener, IndexUpdateMonitorList
 
       // delete obsolete indexes
       attemptDelete();
+   }
+
+   /**
+    * Fixes in a folder the state of this index, for a copy to be packed from it
+    * while the index changes: after a flush, a hard link of each file of the last
+    * commit of each index the list names, and a copy of each file at the root of
+    * the index folder, but the log of the changes not flushed. The index is held
+    * for all of it, and a later change leaves the files of the folder as they are.
+    *
+    * @param state an empty folder, on the file system of the index folder
+    * @return false, with nothing done, when this node doesn't write the index
+    * @throws java.nio.file.FileSystemException if no link can be made there, a
+    *            {@link java.nio.file.NoSuchFileException} apart: a file is missing
+    * @throws UnsupportedOperationException if the index isn't made of files, or
+    *            the file system has no hard link
+    * @throws IOException if the index can't be flushed or read
+    */
+   public synchronized boolean fixState(File state) throws IOException
+   {
+      // read while the index is held: a node that stops writing it has no redo log
+      if (modeHandler.getMode() != IndexerIoMode.READ_WRITE)
+      {
+         return false;
+      }
+      long start = System.currentTimeMillis();
+      flush();
+      int files = 0;
+      for (PersistentIndex index : indexes)
+      {
+         // the merger adds its new index to "indexes" before the list names it
+         if (indexNames.contains(index.getName()))
+         {
+            files += linkLastCommit(index, new File(state, index.getName()));
+         }
+      }
+      files += copyRootFiles(state);
+      LOG.debug("The state of the index {} is fixed for a copy: {} files, {} ms",
+         handler.getContext().getWorkspacePath(true), files, System.currentTimeMillis() - start);
+      return true;
+   }
+
+   /**
+    * Links in a folder the files of the last commit of an index: what is being
+    * written meanwhile and the lock aren't part of it. Its cache of parents is
+    * linked too, for the node that copies not to build it again.
+    *
+    * @return the number of files linked
+    */
+   private int linkLastCommit(PersistentIndex index, File target) throws IOException
+   {
+      Directory directory = index.getDirectory();
+      if (!(directory instanceof FSDirectory))
+      {
+         throw new UnsupportedOperationException("The index " + index.getName() + " isn't made of files");
+      }
+      File source = ((FSDirectory)directory).getDirectory();
+      Set<String> names = new HashSet<String>();
+      for (IndexCommit commit : IndexReader.listCommits(directory))
+      {
+         // the commits come from the oldest to the last one
+         names.clear();
+         names.addAll(commit.getFileNames());
+      }
+      if (new File(source, CachingIndexReader.PARENTS_CACHE_FILE).isFile())
+      {
+         names.add(CachingIndexReader.PARENTS_CACHE_FILE);
+      }
+      Files.createDirectory(target.toPath());
+      for (String name : names)
+      {
+         Files.createLink(new File(target, name).toPath(), new File(source, name).toPath());
+      }
+      return names.size();
+   }
+
+   /**
+    * Copies the files at the root of the index folder: they are never linked, some
+    * are written in place.
+    *
+    * @return the number of files copied
+    */
+   private int copyRootFiles(File state) throws IOException
+   {
+      File root = new File(handler.getContext().getIndexDirectory());
+      File[] files = root.listFiles(File::isFile);
+      if (files == null)
+      {
+         throw new IOException("Cannot list the files of " + root);
+      }
+      int copied = 0;
+      for (File file : files)
+      {
+         if (!RedoLog.REDO_LOG.equals(file.getName()))
+         {
+            copyRootFile(file.toPath(), new File(state, file.getName()).toPath());
+            copied++;
+         }
+      }
+      return copied;
+   }
+
+   private void copyRootFile(Path file, Path copy) throws IOException
+   {
+      Files.copy(file, copy);
+      // the writer of such a file truncates it, then writes it, without holding the index
+      for (int copies = 1; copies < EMPTY_FILE_COPIES && Files.size(copy) == 0; copies++)
+      {
+         waitForTheWriter(file);
+         Files.copy(file, copy, StandardCopyOption.REPLACE_EXISTING);
+      }
+   }
+
+   /**
+    * Waits before an empty copy of a root file is made again.
+    */
+   void waitForTheWriter(Path file) throws IOException
+   {
+      try
+      {
+         Thread.sleep(EMPTY_FILE_PAUSE);
+      }
+      catch (InterruptedException e)
+      {
+         Thread.currentThread().interrupt();
+         throw new InterruptedIOException("Interrupted while " + file + " was copied");
+      }
    }
 
    /**
