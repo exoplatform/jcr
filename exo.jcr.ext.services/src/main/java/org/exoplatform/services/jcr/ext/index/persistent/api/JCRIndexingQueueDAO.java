@@ -18,8 +18,11 @@ package org.exoplatform.services.jcr.ext.index.persistent.api;
 
 import java.util.Calendar;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 import org.exoplatform.commons.api.persistence.GenericDAO;
+import org.exoplatform.services.jcr.ext.index.persistent.entity.JCRIndexPurgeEntity;
 import org.exoplatform.services.jcr.ext.index.persistent.entity.JCRIndexQueueEntity;
 
 public interface JCRIndexingQueueDAO extends GenericDAO<JCRIndexQueueEntity, Long> {
@@ -94,5 +97,58 @@ public interface JCRIndexingQueueDAO extends GenericDAO<JCRIndexQueueEntity, Lon
                                                                                  long lastExecutedId,
                                                                                  Calendar queuedBefore,
                                                                                  int limit);
+
+  /**
+   * @param before a time
+   * @param afterId only the operations whose id is greater are returned
+   * @param upToId the greatest id returned
+   * @param limit the maximum number of operations returned
+   * @return the operations queued before the time, in id order
+   */
+  List<JCRIndexQueueEntity> findOperationsQueuedBefore(Calendar before, long afterId, long upToId, int limit);
+
+  /**
+   * Removes the operations, in one transaction
+   *
+   * @param ids the operations' ids
+   */
+  void deleteOperations(List<Long> ids);
+
+  /**
+   * Locks the purge's row until the caller's transaction ends: whoever takes it
+   * waits for the one that holds it. It is taken by a purge before it reads the
+   * servers, and by a server before it changes what a purge relies on: its own
+   * entry, or its marks
+   */
+  void lockPurge();
+
+  /**
+   * @return how far the queue was purged, as the database holds it
+   */
+  JCRIndexPurgeEntity findPurge();
+
+  /**
+   * Moves forward, never back, how far the queue was purged. To be called under
+   * {@link #lockPurge()}
+   *
+   * @param upToId the greatest id about to be removed
+   * @param upTo the date of the operation of that id
+   */
+  void raisePurgedUpTo(long upToId, Calendar upTo);
+
+  /**
+   * @return the names of the servers that have a mark on an operation of the
+   *         queue
+   */
+  Set<String> findNodeNames();
+
+  /**
+   * @return what the queue knows of each server, by node name
+   */
+  Map<String, JCRIndexingServer> findServers();
+
+  void saveServer(String nodeName, JCRIndexingServer server);
+
+  void removeServer(String nodeName);
 
 }

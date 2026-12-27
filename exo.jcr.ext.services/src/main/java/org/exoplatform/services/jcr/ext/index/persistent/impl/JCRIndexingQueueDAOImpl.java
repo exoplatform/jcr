@@ -17,11 +17,21 @@
 package org.exoplatform.services.jcr.ext.index.persistent.impl;
 
 import java.util.Calendar;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 import org.exoplatform.commons.api.persistence.ExoTransactional;
+import org.exoplatform.commons.api.settings.SettingService;
+import org.exoplatform.commons.api.settings.SettingValue;
+import org.exoplatform.commons.api.settings.data.Context;
+import org.exoplatform.commons.api.settings.data.Scope;
 import org.exoplatform.commons.persistence.impl.GenericDAOJPAImpl;
 import org.exoplatform.services.jcr.ext.index.persistent.api.JCRIndexingQueueDAO;
+import org.exoplatform.services.jcr.ext.index.persistent.api.JCRIndexingServer;
+import org.exoplatform.services.jcr.ext.index.persistent.entity.JCRIndexPurgeEntity;
 import org.exoplatform.services.jcr.ext.index.persistent.entity.JCRIndexQueueEntity;
 
 public class JCRIndexingQueueDAOImpl extends GenericDAOJPAImpl<JCRIndexQueueEntity, Long> implements JCRIndexingQueueDAO {
@@ -29,6 +39,14 @@ public class JCRIndexingQueueDAOImpl extends GenericDAOJPAImpl<JCRIndexQueueEnti
   private static final String CLUSTER_NODE_NAME = "clusterNodeName";
 
   private static final String AFTER_ID          = "afterId";
+
+  private static final Scope  SERVERS_SCOPE     = Scope.APPLICATION.id("jcr-indexing-queue");
+
+  private final SettingService settingService;
+
+  public JCRIndexingQueueDAOImpl(SettingService settingService) {
+    this.settingService = settingService;
+  }
 
   @Override
   @ExoTransactional
@@ -115,6 +133,89 @@ public class JCRIndexingQueueDAOImpl extends GenericDAOJPAImpl<JCRIndexQueueEnti
                              .setParameter(CLUSTER_NODE_NAME, clusterNodeName)
                              .setMaxResults(limit)
                              .getResultList();
+  }
+
+  @Override
+  @ExoTransactional
+  public List<JCRIndexQueueEntity> findOperationsQueuedBefore(Calendar before, long afterId, long upToId, int limit) {
+    return getEntityManager().createNamedQuery("JCRIndexingQueue.findOperationsQueuedBefore", JCRIndexQueueEntity.class)
+                             .setParameter("before", before)
+                             .setParameter(AFTER_ID, afterId)
+                             .setParameter("upToId", upToId)
+                             .setMaxResults(limit)
+                             .getResultList();
+  }
+
+  @Override
+  @ExoTransactional
+  public void deleteOperations(List<Long> ids) {
+    getEntityManager().createNamedQuery("JCRIndexingQueue.deleteOperationsByIds")
+                      .setParameter("ids", ids)
+                      .executeUpdate();
+  }
+
+  @Override
+  @ExoTransactional
+  public void lockPurge() {
+    int locked = getEntityManager().createNamedQuery("JCRIndexingPurge.lock")
+                                   .setParameter("id", JCRIndexPurgeEntity.ROW_ID)
+                                   .executeUpdate();
+    if (locked == 0) {
+      getEntityManager().persist(new JCRIndexPurgeEntity());
+      getEntityManager().flush();
+    }
+  }
+
+  @Override
+  @ExoTransactional
+  public JCRIndexPurgeEntity findPurge() {
+    JCRIndexPurgeEntity purge = getEntityManager().find(JCRIndexPurgeEntity.class, JCRIndexPurgeEntity.ROW_ID);
+    if (purge == null) {
+      return new JCRIndexPurgeEntity();
+    }
+    getEntityManager().refresh(purge);
+    return purge;
+  }
+
+  @Override
+  @ExoTransactional
+  public void raisePurgedUpTo(long upToId, Calendar upTo) {
+    JCRIndexPurgeEntity purge = findPurge();
+    if (purge.getPurgedUpToId() < upToId) {
+      purge.setPurgedUpToId(upToId);
+      purge.setPurgedUpTo(upTo);
+    }
+  }
+
+  @Override
+  @ExoTransactional
+  public Set<String> findNodeNames() {
+    return new HashSet<>(getEntityManager().createNamedQuery("JCRIndexingQueue.findNodeNames", String.class).getResultList());
+  }
+
+  @Override
+  @ExoTransactional
+  public Map<String, JCRIndexingServer> findServers() {
+    return settingService.getSettingsByContextAndScope(Context.GLOBAL.getName(),
+                                                       Context.GLOBAL.getId(),
+                                                       SERVERS_SCOPE.getName(),
+                                                       SERVERS_SCOPE.getId())
+                         .entrySet()
+                         .stream()
+                         .collect(Collectors.toMap(Map.Entry::getKey,
+                                                   entry -> JCRIndexingServer.of(String.valueOf(entry.getValue().getValue()))));
+  }
+
+  @Override
+  @ExoTransactional
+  public void saveServer(String nodeName, JCRIndexingServer server) {
+    settingService.set(Context.GLOBAL, SERVERS_SCOPE, nodeName, SettingValue.create(server.toValue()));
+  }
+
+  @Override
+  @ExoTransactional
+  public void removeServer(String nodeName) {
+    settingService.remove(Context.GLOBAL, SERVERS_SCOPE, nodeName);
   }
 
   @Override

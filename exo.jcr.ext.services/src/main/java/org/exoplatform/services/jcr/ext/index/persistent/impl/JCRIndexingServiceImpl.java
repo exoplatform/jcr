@@ -20,15 +20,19 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.Serializable;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.Calendar;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Deque;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -44,6 +48,7 @@ import javax.jcr.RepositoryException;
 
 import org.apache.commons.io.IOUtils;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.commons.lang3.math.NumberUtils;
 import org.picocontainer.Startable;
 
 import org.exoplatform.commons.api.persistence.ExoTransactional;
@@ -64,18 +69,25 @@ import org.exoplatform.services.jcr.core.ManageableRepository;
 import org.exoplatform.services.jcr.core.WorkspaceContainerFacade;
 import org.exoplatform.services.jcr.ext.index.persistent.JCRIndexingOperationType;
 import org.exoplatform.services.jcr.ext.index.persistent.api.JCRIndexingQueueDAO;
+import org.exoplatform.services.jcr.ext.index.persistent.api.JCRIndexingServer;
 import org.exoplatform.services.jcr.ext.index.persistent.api.JCRIndexingService;
 import org.exoplatform.services.jcr.ext.index.persistent.api.TransientQueueEntrySet;
+import org.exoplatform.services.jcr.ext.index.persistent.entity.JCRIndexPurgeEntity;
 import org.exoplatform.services.jcr.ext.index.persistent.entity.JCRIndexQueueEntity;
+import org.exoplatform.services.jcr.ext.index.persistent.filter.KeptIndexRecoveryFilter;
 import org.exoplatform.services.jcr.ext.index.persistent.model.QueueIdSample;
 import org.exoplatform.services.jcr.impl.core.query.ChangesFilterListsWrapper;
 import org.exoplatform.services.jcr.impl.core.query.IndexRecovery;
 import org.exoplatform.services.jcr.impl.core.query.QueryHandler;
+import org.exoplatform.services.jcr.impl.core.query.QueryHandlerContext;
 import org.exoplatform.services.jcr.impl.core.query.SearchManager;
 import org.exoplatform.services.jcr.impl.core.query.lucene.ChangesHolder;
+import org.exoplatform.services.jcr.impl.core.query.lucene.SearchIndex;
 import org.exoplatform.services.log.ExoLogger;
 import org.exoplatform.services.log.Log;
+import org.exoplatform.services.rpc.RPCException;
 import org.exoplatform.services.rpc.RPCService;
+import org.exoplatform.services.rpc.RemoteCommand;
 
 import jakarta.persistence.EntityManager;
 import jakarta.servlet.ServletContext;
@@ -123,6 +135,18 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
    */
   public static final String                                  WORKSPACE_LAST_OPERATION_FILE_NAME    = "queueLastOperationID";
 
+  private static final long                                   SERVER_WRITE_PERIOD_MILLIS            = TimeUnit.HOURS.toMillis(1);
+
+  private static final int                                    DEFAULT_RETENTION_DAYS                = 7;
+
+  private static final int                                    DEFAULT_ABSENT_SERVER_DAYS            = 30;
+
+  private static final long                                   PURGE_PERIOD_HOURS                    = 1;
+
+  private static final long                                   PURGE_RUN_NANOS                       = TimeUnit.MINUTES.toNanos(10);
+
+  private static final int                                    PURGE_BATCH_SIZE                      = 500;
+
   private static final String                                 PENDING_MARKER_PREFIX                 = "marks pending on ";
 
   private static final Log                                    LOG                                   =
@@ -135,6 +159,16 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
   private static final String                                 BATCH_NUMBER_PARAM                    = "batch.number";
 
   private static final String                                 QUEUE_PROCESSING_PERIOD_SECONDS_PARAM = "queue.periodicity.seconds";
+
+  private static final String                                 RETENTION_DAYS_PARAM                  = "queue.retention.days";
+
+  private static final String                                 PURGE_ENABLED_PARAM                   = "queue.purge.enabled";
+
+  private static final String                                 ABSENT_SERVER_DAYS_PARAM              = "queue.absent.server.days";
+
+  private static final String                                 SERVER_NAME_COMMAND_ID                =
+                                                                                     JCRIndexingService.class.getName()
+                                                                                         + "-serverName";
 
   private final JCRIndexingQueueDAO                           indexingQueueDAO;
 
@@ -208,6 +242,54 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
 
   private boolean                                             initialized;
 
+  private ScheduledExecutorService                            queuePurgingJobService                =
+                                                                                     Executors.newSingleThreadScheduledExecutor();
+
+  private int                                                 retentionDays                         = DEFAULT_RETENTION_DAYS;
+
+  private boolean                                             purgeEnabled                          = true;
+
+  private RPCService                                          clusterRpcService;
+
+  private int                                                 absentServerDays                      = DEFAULT_ABSENT_SERVER_DAYS;
+
+  // Set at start when this node's index lacks operations purged from the queue:
+  // the date of the last one, and the start of its last complete pass before
+  private Long                                                missingUpTo;
+
+  private Long                                                lastPassBeforeMissing;
+
+  // The date of the last operation purged at start, null when none was
+  private Long                                                purgedUpTo;
+
+  // True once this start read what the queue knows of this node
+  private boolean                                             registered;
+
+  // An index of this node lacks purged operations: it was kept, or copied from a
+  // node whose index lacks them
+  private boolean                                             indexLacksOperations;
+
+  // Waiting for a complete pass which starts after they are added
+  private final Queue<Runnable>                               afterThePass                          = new ConcurrentLinkedQueue<>();
+
+  // Their pass is done: the queue consumer's task runs them
+  private final Queue<Runnable>                               dueTasks                              = new ConcurrentLinkedQueue<>();
+
+  // Answers this node's name, for another node to read its entry
+  private RemoteCommand                                       serverNameCommand;
+
+  // Set by the periodic write, which starts once every index is open
+  private boolean                                             indexesOpened;
+
+  // The start of this node's last complete pass over the queue, 0 before the
+  // first
+  private volatile long                                       lastCompletePass;
+
+  private long                                                lastServerWrite;
+
+  // The last warning of a write of this node's entry that failed
+  private Long                                                writeWarningTime;
+
   public JCRIndexingServiceImpl(ExoContainerContext containerContext,
                                 EntityManagerService entityManagerService,
                                 RepositoryService repositoryService,
@@ -242,6 +324,34 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
                  value,
                  queueProcessingPeriod);
       }
+    }
+    if (params.containsKey(RETENTION_DAYS_PARAM)) {
+      String value = params.getValueParam(RETENTION_DAYS_PARAM).getValue();
+      int days = NumberUtils.toInt(value, 0);
+      if (days > 0) {
+        retentionDays = days;
+      } else {
+        LOG.warn("Invalid parameter {} with value {}, {} days are used", RETENTION_DAYS_PARAM, value, retentionDays);
+      }
+    }
+    if (params.containsKey(ABSENT_SERVER_DAYS_PARAM)) {
+      String value = params.getValueParam(ABSENT_SERVER_DAYS_PARAM).getValue();
+      int days = NumberUtils.toInt(value, 0);
+      if (days > 0) {
+        absentServerDays = days;
+      } else {
+        LOG.warn("Invalid parameter {} with value {}, {} days are used", ABSENT_SERVER_DAYS_PARAM, value, absentServerDays);
+      }
+    }
+    if (absentServerDays < retentionDays) {
+      LOG.warn("Parameter {} is below {}: the purge waits {} days for an absent server",
+               ABSENT_SERVER_DAYS_PARAM,
+               RETENTION_DAYS_PARAM,
+               retentionDays);
+      absentServerDays = retentionDays;
+    }
+    if (params.containsKey(PURGE_ENABLED_PARAM)) {
+      purgeEnabled = !"false".equalsIgnoreCase(StringUtils.trim(params.getValueParam(PURGE_ENABLED_PARAM).getValue()));
     }
     clusterNodeName =
                     params.containsKey(CLUSTER_NODE_NAME_PARAMETER) ? params.getValueParam(CLUSTER_NODE_NAME_PARAMETER).getValue()
@@ -313,6 +423,10 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
     if (!queueProducingJobService.isShutdown()) {
       queueProducingJobService.shutdown();
     }
+    // A purge ends after its current batch
+    if (!queuePurgingJobService.isShutdown()) {
+      queuePurgingJobService.shutdown();
+    }
     if (!queueConsumingJobService.isShutdown() && !queueConsumingJobService.isTerminated()) {
       queueConsumingJobService.shutdownNow();
     }
@@ -331,6 +445,11 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
     if (localLastOperationId != null) {
       // Otherwise this node neither queued nor applied an operation since its start
       keepingItsSchedule("last operation id persister at stop", this::persistLastOperationId).run();
+    }
+    writeThisServer(true);
+    awaitTermination(queuePurgingJobService, "queue purge");
+    if (serverNameCommand != null) {
+      clusterRpcService.unregisterCommand(serverNameCommand);
     }
   }
 
@@ -359,6 +478,14 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
    */
   long nanoTime() {
     return System.nanoTime();
+  }
+
+  /**
+   * @return the node's clock, in milliseconds, which the operations' dates come
+   *         from
+   */
+  long currentTimeMillis() {
+    return System.currentTimeMillis();
   }
 
   /**
@@ -528,7 +655,16 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
 
     LOG.debug("Initialize JCR QUEUE Indexing Service");
 
+    QueryHandlerContext context = handler == null ? null : handler.getContext();
+    clusterRpcService = context == null ? null : context.getRPCService();
+    if (clusterRpcService == null) {
+      LOG.warn("No RPC service: the indexing queue is not purged");
+    } else {
+      serverNameCommand = clusterRpcService.registerCommand(serverNameCommand());
+    }
     retrieveLocalLastOperationFile();
+    // Before this node reads or marks the queue: from here on a purge waits for it
+    registerThisServer();
     if (this.localLastOperationFile == null || !this.localLastOperationFile.exists()) {
       try {
         // Retrieve file from coordinator if it doesn't exist locally
@@ -549,6 +685,413 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
       updateQueueSwitchStatusInFile();
     }
     initialized = true;
+  }
+
+  private RemoteCommand serverNameCommand() {
+    return new RemoteCommand() {
+      @Override
+      public String getId() {
+        return SERVER_NAME_COMMAND_ID;
+      }
+
+      @Override
+      public Serializable execute(Serializable[] args) {
+        return clusterNodeName;
+      }
+    };
+  }
+
+  /**
+   * {@inheritDoc}
+   */
+  @Override
+  public void replaceIndexBehindThePurge(QueryHandler handler) {
+    QueryHandlerContext context = handler.getContext();
+    String indexDirectory = context.getIndexDirectory();
+    if (StringUtils.isBlank(indexDirectory)) {
+      return;
+    }
+    if (handler instanceof SearchIndex searchIndex && !namesItsRecoveryFilters(context)) {
+      // In place of the engine's default filter, which replaces an index whose
+      // document count differs from the coordinator's
+      searchIndex.addRecoveryFilterClass(KeptIndexRecoveryFilter.class.getName());
+    }
+    File directory = new File(indexDirectory);
+    IndexReplacement.endAnInterruptedReplacement(directory);
+    boolean copies = copiesTheIndexOfAnotherServer(handler);
+    if (!IndexReplacement.holdsAnIndex(directory)) {
+      // An empty index is copied or built at its opening
+      if (copies) {
+        takeWhatTheCoordinatorsCopyLacks(directory);
+      }
+      return;
+    }
+    if (missingUpTo == null) {
+      return;
+    }
+    Exception failure = null;
+    if (copies) {
+      JCRIndexingServer coordinator = coordinatorEntry();
+      if (coordinator != null && !lacksOperations(coordinator)) {
+        try {
+          IndexReplacement.replaceByTheCoordinatorsIndex(context, directory);
+          LOG.warn("The index {} lacked operations purged from the indexing queue: it was replaced by a copy of the coordinator's",
+                   directory.getAbsolutePath());
+          return;
+        } catch (Exception e) {
+          failure = e;
+        }
+      }
+    }
+    if (!IndexReplacement.holdsAnIndex(directory)) {
+      LOG.error("Neither the copy nor the former index could take the place of the index {}: both are beside it, and its empty"
+          + " place is filled at its opening",
+                directory.getAbsolutePath(),
+                failure);
+      return;
+    }
+    indexLacksOperations = true;
+    Instant upTo = Instant.ofEpochMilli(missingUpTo);
+    // A later last pass than the purged date says nothing of this index
+    Object from = lastPassBeforeMissing != null && lastPassBeforeMissing < missingUpTo ?
+                                                                                       Instant.ofEpochMilli(lastPassBeforeMissing) :
+                                                                                       "an unknown time";
+    String message = "The index {} lacks indexing operations queued from {} to {}, which were purged from the queue. Restart the"
+        + " server while the cluster's coordinator is a server whose index lacks none, to copy that index."
+        + " When no server's index is complete, only an administrator's rebuild of an index from the repository restores them";
+    if (failure == null) {
+      LOG.error(message, directory.getAbsolutePath(), from, upTo);
+    } else {
+      LOG.error(message, directory.getAbsolutePath(), from, upTo, failure);
+    }
+  }
+
+  /**
+   * {@inheritDoc}
+   */
+  @Override
+  public void runAfterTheNextCompletePass(Runnable task) {
+    afterThePass.add(task);
+  }
+
+  /**
+   * @return true when the index's configuration names its recovery filters,
+   *         which are then left as they are; false when it cannot be read, so
+   *         that the index is kept
+   */
+  private static boolean namesItsRecoveryFilters(QueryHandlerContext context) {
+    try {
+      QueryHandlerEntry config = (QueryHandlerEntry) context.getContainer().getComponent(QueryHandlerEntry.class);
+      return config.getParameterValue(QueryHandlerParams.PARAM_INDEX_RECOVERY_FILTER, null) != null;
+    } catch (RuntimeException e) {
+      LOG.warn("Could not read the configuration of the index {}: it is kept at its opening", context.getIndexDirectory(), e);
+      return false;
+    }
+  }
+
+  private static boolean lacksOperations(JCRIndexingServer server) {
+    return server.dropped() || server.missingUpTo() != null;
+  }
+
+  /**
+   * @return the entry of the cluster's coordinator, or null when it cannot be
+   *         read or the coordinator does not say its name in time
+   */
+  private JCRIndexingServer coordinatorEntry() {
+    try {
+      Object name = clusterRpcService.executeCommandOnCoordinator(serverNameCommand, KeptIndexRecoveryFilter.COORDINATOR_ANSWER_MILLIS);
+      return name == null ? null : serverEntry(name.toString());
+    } catch (Exception e) {
+      LOG.warn("Could not ask the cluster's coordinator its name", e);
+      return null;
+    }
+  }
+
+  private JCRIndexingServer serverEntry(String name) {
+    try {
+      return indexingQueueDAO.findServers().get(name);
+    } catch (RuntimeException e) {
+      LOG.warn("Could not read the entry of the server {} in the indexing queue", name, e);
+      return null;
+    }
+  }
+
+  // The engine copies the coordinator's index into an empty one
+  private void takeWhatTheCoordinatorsCopyLacks(File directory) {
+    JCRIndexingServer coordinator = coordinatorEntry();
+    if (coordinator != null) {
+      takeWhatItsSourceLacks(coordinator, directory.getAbsolutePath());
+    } else if (missingUpTo != null) {
+      // What the copy lacks is not known: what this node lacked stays
+      indexLacksOperations = true;
+    }
+  }
+
+  // A copy lacks what its source lacks
+  private void takeWhatItsSourceLacks(JCRIndexingServer source, String index) {
+    Long upTo = source.missingUpTo() == null ? purgedUpTo : source.missingUpTo();
+    if (!lacksOperations(source) || upTo == null) {
+      return;
+    }
+    if (missingUpTo == null || missingUpTo < upTo) {
+      missingUpTo = upTo;
+    }
+    indexLacksOperations = true;
+    LOG.error("The index {} is copied from a server whose index lacks indexing operations queued up to {}, purged from the queue:"
+        + " it lacks them too", index, Instant.ofEpochMilli(upTo));
+    try {
+      saveThisServer();
+    } catch (RuntimeException e) {
+      LOG.warn("Could not write that this server's index lacks purged operations: the next write of its entry does", e);
+    }
+  }
+
+  /**
+   * @return true when the start copies another cluster node's index in place of
+   *         an empty one, rather than rebuilding it
+   */
+  private static boolean copiesTheIndexOfAnotherServer(QueryHandler handler) {
+    QueryHandlerContext context = handler.getContext();
+    RPCService rpcService = context.getRPCService();
+    if (rpcService == null || !context.isRecoveryFilterUsed() || context.getIndexRecovery() == null
+        || handler instanceof SearchIndex searchIndex
+            && !SearchIndex.INDEX_RECOVERY_MODE_FROM_COORDINATOR.equals(searchIndex.getIndexRecoveryMode())) {
+      return false;
+    }
+    try {
+      return !rpcService.isCoordinator();
+    } catch (RPCException e) {
+      LOG.warn("The cluster's coordinator is not known: no index can be copied", e);
+      return false;
+    }
+  }
+
+  private void registerThisServer() {
+    try {
+      registerServer();
+    } catch (RuntimeException e) {
+      LOG.warn("Could not register this server with the indexing queue: a purge may not wait for it. Restart it once the"
+          + " database answers", e);
+    }
+  }
+
+  /**
+   * Writes this node as seen now, after reading what the queue knew of it and
+   * whether its index lacks purged operations
+   */
+  @ExoTransactional
+  void registerServer() {
+    indexingQueueDAO.lockPurge();
+    JCRIndexingServer previous = indexingQueueDAO.findServers().get(clusterNodeName);
+    JCRIndexPurgeEntity purge = indexingQueueDAO.findPurge();
+    lastPassBeforeMissing = previous == null ? null : previous.lastPass();
+    Calendar purged = purge.getPurgedUpTo();
+    purgedUpTo = purged == null ? null : purged.getTimeInMillis();
+    missingUpTo = null;
+    if (lacksPurgedOperations(previous, purge.getPurgedUpToId())) {
+      // What an earlier start did not replace is kept, unless the purge stopped
+      // waiting for this node since
+      missingUpTo = previous != null && !previous.dropped() && previous.missingUpTo() != null ?
+                                                                                              previous.missingUpTo() :
+                                                                                              purgedUpTo;
+    }
+    registered = true;
+    indexingQueueDAO.saveServer(clusterNodeName,
+                                new JCRIndexingServer(lastPassBeforeMissing,
+                                                      currentTimeMillis(),
+                                                      false,
+                                                      statusFileOperationId(),
+                                                      missingUpTo));
+  }
+
+  /**
+   * The purge waits for every node it knows, so a node's index lacks purged
+   * operations only when the purge stopped waiting for it, when an earlier start
+   * did not replace it, or when it holds less than the node had written and than
+   * was purged: an older index was put back
+   */
+  private boolean lacksPurgedOperations(JCRIndexingServer previous, long purgedUpToId) {
+    Long held = statusFileOperationId();
+    if (previous == null) {
+      return held != null && held < purgedUpToId;
+    }
+    return previous.dropped() || previous.missingUpTo() != null
+        || previous.applied() != null && held != null && held < Math.min(previous.applied(), purgedUpToId);
+  }
+
+  /**
+   * @return the greatest operation id this node's index holds, as its status
+   *         file says, or null
+   */
+  private Long statusFileOperationId() {
+    String lastOperation = getLastExecutedOperation();
+    return StringUtils.isBlank(lastOperation) ? null : Long.valueOf(lastOperation.split(";")[0].trim());
+  }
+
+  /**
+   * Writes, hourly and at stop, that this node is there and since when its last
+   * complete pass over the queue started
+   */
+  void writeThisServer(boolean atStop) {
+    indexesOpened |= !atStop;
+    long now = currentTimeMillis();
+    if (!initialized || !atStop && now - lastServerWrite < SERVER_WRITE_PERIOD_MILLIS) {
+      return;
+    }
+    try {
+      JCRIndexingServer written = saveThisServer();
+      // The setting service keeps a failed write to itself
+      if (written != null && !written.equals(indexingQueueDAO.findServers().get(clusterNodeName))) {
+        throw new IllegalStateException("The settings do not hold what was written");
+      }
+      lastServerWrite = now;
+    } catch (RuntimeException e) {
+      // The next run of the task, seconds later, writes again
+      if (writeWarningTime == null || now - writeWarningTime >= SERVER_WRITE_PERIOD_MILLIS) {
+        writeWarningTime = now;
+        LOG.warn("Could not write this server's entry in the indexing queue. The purge stops waiting for a server not written for {} days",
+                 absentServerDays,
+                 e);
+      }
+    }
+  }
+
+  /**
+   * @return the entry written, or null when the purge no longer waits for this
+   *         node
+   */
+  @ExoTransactional
+  JCRIndexingServer saveThisServer() {
+    indexingQueueDAO.lockPurge();
+    JCRIndexingServer saved = indexingQueueDAO.findServers().get(clusterNodeName);
+    if (saved != null && saved.dropped()) {
+      // Kept as it is: the next start reads it
+      LOG.error("The purge of the indexing queue no longer waits for this server: its search index may lack operations."
+          + " Restart it: its index is then copied from the cluster's coordinator, when that one's lacks none");
+      return null;
+    }
+    // Nothing is missing once every index is open and none lacks operations: a
+    // start stopped before may not have replaced a later index
+    Long missing = indexLacksOperations || !indexesOpened ? missingUpTo : null;
+    if (missing == null && !registered && saved != null) {
+      // This start did not read what was missing: it cannot clear it
+      missing = saved.missingUpTo();
+    }
+    long pass = lastCompletePass;
+    Long lastPass = missing == null && pass > 0 ? Long.valueOf(pass) : saved == null ? null : saved.lastPass();
+    JCRIndexingServer written = new JCRIndexingServer(lastPass, currentTimeMillis(), false, statusFileOperationId(), missing);
+    indexingQueueDAO.saveServer(clusterNodeName, written);
+    return written;
+  }
+
+  /**
+   * One run of the purge, on the cluster's coordinator: stops waiting for the
+   * servers not seen for the limit, then removes, by batches, the operations
+   * older than the retention that every server it still waits for applied. Each
+   * batch is its own transaction under the purge's lock, so the servers and the
+   * marks it reads do not change before it removes the operations
+   */
+  void purgeQueue() {
+    if (!purgeEnabled || !initialized || !isCoordinator()) {
+      return;
+    }
+    computeCurrentContainer();
+    Calendar before = Calendar.getInstance();
+    before.setTimeInMillis(currentTimeMillis() - TimeUnit.DAYS.toMillis(retentionDays));
+    Long upToId = indexingQueueDAO.findGreatestIdQueuedBefore(before);
+    if (upToId == null) {
+      return;
+    }
+    dropAbsentServers(indexingQueueDAO.findNodeNames());
+    long start = nanoTime();
+    long afterId = 0;
+    int purged = 0;
+    PurgedBatch batch;
+    do {
+      batch = purgeBatch(before, afterId, upToId);
+      afterId = batch.lastId();
+      purged += batch.removed();
+    } while (batch.read() == purgeBatchSize() && nanoTime() - start < PURGE_RUN_NANOS);
+    if (purged > 0) {
+      LOG.info("Purged {} operations queued more than {} days ago from the indexing queue", purged, retentionDays);
+    }
+  }
+
+  int purgeBatchSize() {
+    return PURGE_BATCH_SIZE;
+  }
+
+  private boolean isCoordinator() {
+    try {
+      return clusterRpcService != null && clusterRpcService.isCoordinator();
+    } catch (RPCException e) {
+      LOG.debug("The cluster's coordinator is not known yet", e);
+      return false;
+    }
+  }
+
+  /**
+   * Starts the limit of a server known by its marks only, stops waiting for a
+   * server not seen for the limit, and forgets a server it stopped waiting for
+   * once no operation has its mark
+   *
+   * @param marked the names that have a mark in the queue
+   */
+  @ExoTransactional
+  void dropAbsentServers(Set<String> marked) {
+    indexingQueueDAO.lockPurge();
+    Map<String, JCRIndexingServer> servers = indexingQueueDAO.findServers();
+    long now = currentTimeMillis();
+    marked.stream()
+          .filter(name -> !servers.containsKey(name))
+          .forEach(name -> indexingQueueDAO.saveServer(name, new JCRIndexingServer(null, now, false, null, null)));
+    servers.forEach((name, server) -> {
+      if (server.dropped()) {
+        if (!marked.contains(name)) {
+          indexingQueueDAO.removeServer(name);
+        }
+      } else if (!clusterNodeName.equals(name) && now - server.seen() > TimeUnit.DAYS.toMillis(absentServerDays)) {
+        LOG.warn("The purge of the indexing queue no longer waits for the server {}, not seen since {}",
+                 name,
+                 Instant.ofEpochMilli(server.seen()));
+        indexingQueueDAO.saveServer(name, server.drop());
+      }
+    });
+  }
+
+  @ExoTransactional
+  PurgedBatch purgeBatch(Calendar before, long afterId, long upToId) {
+    indexingQueueDAO.lockPurge();
+    if (queuePurgingJobService.isShutdown()) {
+      return new PurgedBatch(0, afterId, 0);
+    }
+    Set<String> awaited = indexingQueueDAO.findServers()
+                                          .entrySet()
+                                          .stream()
+                                          .filter(server -> !server.getValue().dropped())
+                                          .map(Map.Entry::getKey)
+                                          .collect(Collectors.toCollection(HashSet::new));
+    awaited.add(clusterNodeName);
+    List<JCRIndexQueueEntity> operations = indexingQueueDAO.findOperationsQueuedBefore(before, afterId, upToId, purgeBatchSize());
+    if (operations.isEmpty()) {
+      return new PurgedBatch(0, afterId, 0);
+    }
+    List<JCRIndexQueueEntity> applied = operations.stream()
+                                                  .filter(operation -> operation.getNodes().containsAll(awaited))
+                                                  .toList();
+    if (!applied.isEmpty()) {
+      JCRIndexQueueEntity last = applied.get(applied.size() - 1);
+      try {
+        indexingQueueDAO.raisePurgedUpTo(last.getId(), last.getModificationDate());
+        indexingQueueDAO.deleteOperations(applied.stream().map(JCRIndexQueueEntity::getId).toList());
+      } catch (RuntimeException e) {
+        // The transaction is committed even so, unless it can only roll back: a
+        // delete that fails would keep the marks it removed
+        entityManagerService.getEntityManager().getTransaction().setRollbackOnly();
+        throw e;
+      }
+    }
+    return new PurgedBatch(operations.size(), operations.get(operations.size() - 1).getId(), applied.size());
   }
 
   /**
@@ -660,6 +1203,12 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
       // This node's own index
       return;
     }
+    if (marker.length == 3) {
+      JCRIndexingServer source = serverEntry(marker[1]);
+      if (source != null) {
+        takeWhatItsSourceLacks(source, "of workspace '" + workspaceId + "'");
+      }
+    }
     startMarkRemoval();
     try {
       moveTheMarksOfTheIndex(workspaceId, marker);
@@ -704,6 +1253,8 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
 
   @ExoTransactional
   int removeTheMarksOfABatch(String workspaceId) {
+    // A purge must not remove an operation whose mark is being taken away
+    indexingQueueDAO.lockPurge();
     List<JCRIndexQueueEntity> operations =
                                          indexingQueueDAO.findOperationsOfWorkspaceExecutedByClusterNode(workspaceId,
                                                                                                         clusterNodeName,
@@ -916,7 +1467,6 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
     updateLastNewOperationId(indexQueueEntity.getId());
   }
 
-  @ExoTransactional
   public void updateQueueSwitchStatusInFile() {
     try {
       String lastExecutedOperation = getLastExecutedOperation();
@@ -934,38 +1484,42 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
         // from coordinator, the QUEUE has to be updated to reflect that
         // the current copied indexes are applied on currentClusterNode too
         // And operation id is less than id from file
-        int offset = 0;
-        int proceededOperations = 0;
+        int proceededOperations;
         int totalProceededOperations = 0;
         long lastExecutedId = Long.parseLong(lastExecutedIdString);
-        Long totalIndexingOperations = indexingQueueDAO.count();
         do {
-          List<JCRIndexQueueEntity> indexingQueueEntities =
-                                                          indexingQueueDAO.findAllOperationExecutedByClusterNode(oldClusterNodeName,
-                                                                                                                 clusterNodeName,
-                                                                                                                 lastExecutedId,
-                                                                                                                 offset,
-                                                                                                                 batchNumber);
-          // Mark all operations as executed for node as well
-          for (JCRIndexQueueEntity jcrIndexQueueEntity : indexingQueueEntities) {
-            jcrIndexQueueEntity.addNode(clusterNodeName);
-          }
-          indexingQueueDAO.updateAll(indexingQueueEntities);
-          proceededOperations = indexingQueueEntities.size();
+          proceededOperations = markTheOperationsOfABatch(oldClusterNodeName, lastExecutedId);
           totalProceededOperations += proceededOperations;
 
-          LOG.debug("Retrieved indexes update: {} / {}", totalProceededOperations, totalIndexingOperations);
+          LOG.debug("Retrieved indexes update: {}", totalProceededOperations);
         } while (proceededOperations == batchNumber);
 
-        LOG.debug("End: Update Queue with last status because the indexes was manually copied. Total indexes updates: {} / {}",
-                  totalProceededOperations,
-                  totalIndexingOperations);
+        LOG.debug("End: Update Queue with last status because the indexes was manually copied. Total indexes updates: {}",
+                  totalProceededOperations);
 
         updateLastNewOperationId(lastExecutedId);
       }
     } catch (Exception e) {
       throw new IllegalStateException("Couldn't read file JCR queue indexing last operation id", e);
     }
+  }
+
+  /**
+   * Marks, in one transaction, the next operations that the other node applied
+   * and this node did not
+   */
+  @ExoTransactional
+  public int markTheOperationsOfABatch(String oldClusterNodeName, long lastExecutedId) {
+    List<JCRIndexQueueEntity> operations = indexingQueueDAO.findAllOperationExecutedByClusterNode(oldClusterNodeName,
+                                                                                                 clusterNodeName,
+                                                                                                 lastExecutedId,
+                                                                                                 0,
+                                                                                                 batchNumber);
+    for (JCRIndexQueueEntity operation : operations) {
+      operation.addNode(clusterNodeName);
+    }
+    indexingQueueDAO.updateAll(operations);
+    return operations.size();
   }
 
   public String getLastExecutedOperation() {
@@ -1022,7 +1576,7 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
             // delete all
             // previous indexing Operations relative to this UUID
             LOG.debug("Delete all previous indexing operations with JCR UUID '{}' since the node was deleted", removeNodeUUID);
-            indexingQueueDAO.deleteOperationsByJCRUUID(removeNodeUUID);
+            deleteOperationsOfARemovedNode(removeNodeUUID);
           }
           // 2. Second step: add a new entry in queue to requesting unindexing
           // this node with its parent
@@ -1034,7 +1588,7 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
             // delete all
             // previous indexing Operations relative to this UUID
             LOG.debug("Delete all previous indexing operations with JCR UUID '{}' since the node was deleted", removeNodeUUID);
-            indexingQueueDAO.deleteOperationsByJCRUUID(removeNodeUUID);
+            deleteOperationsOfARemovedNode(removeNodeUUID);
           }
           // 2. Second step: add a new entry in queue to requesting unindexing
           // this node without a change on its parent
@@ -1052,6 +1606,21 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
       } finally {
         RequestLifeCycle.end();
       }
+    }
+  }
+
+  /**
+   * A purge can remove rows of the same node at the same time: the database then
+   * ends one of the two transactions, and this one is tried once more
+   */
+  private void deleteOperationsOfARemovedNode(String jcrUUID) {
+    try {
+      indexingQueueDAO.deleteOperationsByJCRUUID(jcrUUID);
+    } catch (RuntimeException e) {
+      LOG.debug("The operations of the removed node '{}' are deleted again", jcrUUID, e);
+      RequestLifeCycle.end();
+      RequestLifeCycle.begin(entityManagerService);
+      indexingQueueDAO.deleteOperationsByJCRUUID(jcrUUID);
     }
   }
 
@@ -1090,6 +1659,9 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
   }
 
   void applyIndexChangesOnJCR() throws Exception {
+    long passStart = currentTimeMillis();
+    // Those added while this pass reads wait for the next one
+    int awaitingThisPass = afterThePass.size();
     int offset = 0;
     int proceededOperations = 0;
     do {
@@ -1099,6 +1671,13 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
       // Stops between two batches when the server stops: the operations left
       // stay in the queue for the next start
     } while (proceededOperations == batchNumber && !queueConsumingJobService.isShutdown());
+    // A pass cut by the stop leaves the time of the last complete one
+    if (proceededOperations < batchNumber) {
+      lastCompletePass = passStart;
+      for (; awaitingThisPass > 0; awaitingThisPass--) {
+        dueTasks.add(afterThePass.poll());
+      }
+    }
   }
 
   void updateLastNewOperationId(final long id) {
@@ -1294,8 +1873,11 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
                                this::persistQueueOperations,
                                queueProcessingPeriod);
 
-    // Persist last executed operation id when changed
+    // Persist last executed operation id when changed, then this server's entry
     scheduleKeepingItsSchedule(filePersisterThread, "last operation id persister", this::persistLastOperationId, 10);
+    scheduleKeepingItsSchedule(filePersisterThread, "indexing queue server write", () -> writeThisServer(false), 10);
+
+    scheduleHourly(queuePurgingJobService, "queue purge", this::purgeQueue);
   }
 
   /**
@@ -1327,6 +1909,11 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
       indexingOperationIsRunning.set(false);
       RequestLifeCycle.end();
     }
+    // Outside the service's lock, which saves, a start and the stop wait for:
+    // a task may wait for the coordinator
+    for (Runnable task = dueTasks.poll(); task != null && !queueConsumingJobService.isShutdown(); task = dueTasks.poll()) {
+      task.run();
+    }
   }
 
   /**
@@ -1343,7 +1930,18 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
     executor.scheduleAtFixedRate(keepingItsSchedule(name, task), 0, periodInSeconds, TimeUnit.SECONDS);
   }
 
+  /**
+   * Schedules a task every hour from one hour after now, keeping its schedule
+   * after an error
+   */
+  void scheduleHourly(ScheduledExecutorService executor, String name, Runnable task) {
+    executor.scheduleAtFixedRate(keepingItsSchedule(name, task), PURGE_PERIOD_HOURS, PURGE_PERIOD_HOURS, TimeUnit.HOURS);
+  }
+
   private record WorkspaceIndex(File directory, BooleanSupplier preparingACopy) {
+  }
+
+  private record PurgedBatch(int read, long lastId, int removed) {
   }
 
 }

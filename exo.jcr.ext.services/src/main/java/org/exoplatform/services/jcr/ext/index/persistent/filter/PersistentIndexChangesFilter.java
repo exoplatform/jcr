@@ -43,6 +43,10 @@ public class PersistentIndexChangesFilter extends DefaultChangesFilter implement
     super(searchManager, parentSearchManager, config, indexingTree, parentIndexingTree, handler, parentHandler, cfm, false);
     this.jcrIndexingQueueService= ExoContainerContext.getService(JCRIndexingService.class);
     this.jcrIndexingQueueService.init(handler, config);
+    // Before the indexes are opened: an index behind the purge of the queue may
+    // be replaced by a copy of another server's
+    replaceIfBehindThePurge(parentHandler);
+    replaceIfBehindThePurge(handler);
 
     super.init();
     if (!keepsTheQueueMarks(handler)) {
@@ -50,6 +54,13 @@ public class PersistentIndexChangesFilter extends DefaultChangesFilter implement
       this.jcrIndexingQueueService.registerWorkspaceIndex(searchManager.getWsId(),
                                                           handler.getContext().getIndexDirectory(),
                                                           preparingACopy(handler));
+    }
+  }
+
+  private void replaceIfBehindThePurge(QueryHandler queryHandler) {
+    // The system workspace's index is opened once, by the first workspace
+    if (!queryHandler.isInitialized()) {
+      jcrIndexingQueueService.replaceIndexBehindThePurge(queryHandler);
     }
   }
 

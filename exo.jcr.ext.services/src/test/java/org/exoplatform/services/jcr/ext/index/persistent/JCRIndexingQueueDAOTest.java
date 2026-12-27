@@ -22,6 +22,8 @@ import java.sql.ResultSet;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
@@ -33,6 +35,7 @@ import org.exoplatform.commons.persistence.impl.EntityManagerService;
 import org.exoplatform.container.ExoContainerContext;
 import org.exoplatform.container.component.RequestLifeCycle;
 import org.exoplatform.services.jcr.ext.BaseStandaloneTest;
+import org.exoplatform.services.jcr.ext.index.persistent.api.JCRIndexingServer;
 import org.exoplatform.services.jcr.ext.index.persistent.entity.JCRIndexQueueEntity;
 import org.exoplatform.services.jcr.ext.index.persistent.impl.JCRIndexingQueueDAOImpl;
 
@@ -173,6 +176,115 @@ public class JCRIndexingQueueDAOTest extends BaseStandaloneTest
                             });
 
       assertTrue("The columns an index of the queue starts with: " + indexedFirst, indexedFirst.contains("JCR_UUID"));
+   }
+
+   public void testOperationsQueuedBeforeATimeAreReadInIdOrderWithinTheIds()
+   {
+      indexingQueueDAO.deleteAll();
+      JCRIndexQueueEntity first = operation(minutesAgo(10), "node");
+      operation(minutesAgo(1), "node");
+      JCRIndexQueueEntity second = operation(minutesAgo(12), "node");
+      JCRIndexQueueEntity third = operation(minutesAgo(11), "node");
+      Calendar before = minutesAgo(5);
+
+      assertEquals(List.of(first.getId(), second.getId()),
+                   ids(indexingQueueDAO.findOperationsQueuedBefore(before, 0, third.getId(), 2)));
+      assertEquals(List.of(second.getId(), third.getId()),
+                   ids(indexingQueueDAO.findOperationsQueuedBefore(before, first.getId(), third.getId(), 10)));
+      assertEquals(List.of(second.getId()),
+                   ids(indexingQueueDAO.findOperationsQueuedBefore(before, first.getId(), second.getId(), 10)));
+   }
+
+   public void testTheOperationsOfTheGivenIdsAreDeletedWithTheirMarksWithoutATransactionOfTheCaller()
+   {
+      indexingQueueDAO.deleteAll();
+      JCRIndexQueueEntity removed = operation(minutesAgo(1), "node");
+      JCRIndexQueueEntity kept = operation(minutesAgo(1), "node");
+
+      indexingQueueDAO.deleteOperations(List.of(removed.getId()));
+
+      EntityManager entityManager = ExoContainerContext.getService(EntityManagerService.class).getEntityManager();
+      entityManager.clear();
+      assertEquals(List.of(kept.getId()), ids(indexingQueueDAO.findAll()));
+      Number marks = (Number) entityManager.createNativeQuery("SELECT COUNT(*) FROM JCR_INDEXING_QUEUE_NODES"
+         + " WHERE INDEXING_QUEUE_ID = " + removed.getId()).getSingleResult();
+      assertEquals(0, marks.intValue());
+   }
+
+   public void testThePurgeOnlyMovesForward()
+   {
+      EntityManager entityManager = ExoContainerContext.getService(EntityManagerService.class).getEntityManager();
+      forgetThePurge(entityManager);
+      try
+      {
+         // The lock creates the row when the database has none
+         indexingQueueDAO.lockPurge();
+         assertEquals(0, indexingQueueDAO.findPurge().getPurgedUpToId());
+
+         Calendar twoDaysAgo = minutesAgo(2 * 24 * 60);
+         indexingQueueDAO.raisePurgedUpTo(5, twoDaysAgo);
+         indexingQueueDAO.raisePurgedUpTo(3, minutesAgo(3 * 24 * 60));
+         entityManager.clear();
+         assertEquals(5, indexingQueueDAO.findPurge().getPurgedUpToId());
+         assertEquals(twoDaysAgo.getTimeInMillis(), indexingQueueDAO.findPurge().getPurgedUpTo().getTimeInMillis());
+
+         Calendar aDayAgo = minutesAgo(24 * 60);
+         indexingQueueDAO.raisePurgedUpTo(7, aDayAgo);
+         entityManager.clear();
+         assertEquals(7, indexingQueueDAO.findPurge().getPurgedUpToId());
+         assertEquals(aDayAgo.getTimeInMillis(), indexingQueueDAO.findPurge().getPurgedUpTo().getTimeInMillis());
+      }
+      finally
+      {
+         forgetThePurge(entityManager);
+      }
+   }
+
+   public void testTheServersAreKeptByName()
+   {
+      removeTheServers();
+      try
+      {
+         indexingQueueDAO.saveServer("node1", new JCRIndexingServer(null, 10, false, null, null));
+         indexingQueueDAO.saveServer("node2", new JCRIndexingServer(5L, 20, true, 6L, 8L));
+         indexingQueueDAO.saveServer("node1", new JCRIndexingServer(7L, 30, false, null, null));
+
+         assertEquals(Map.of("node1", new JCRIndexingServer(7L, 30, false, null, null), "node2", new JCRIndexingServer(5L, 20, true, 6L, 8L)),
+                      indexingQueueDAO.findServers());
+
+         indexingQueueDAO.removeServer("node1");
+         assertEquals(Set.of("node2"), indexingQueueDAO.findServers().keySet());
+      }
+      finally
+      {
+         removeTheServers();
+      }
+   }
+
+   public void testTheNamesThatHaveAMarkAreRead()
+   {
+      indexingQueueDAO.deleteAll();
+      assertEquals(Set.of(), indexingQueueDAO.findNodeNames());
+
+      JCRIndexQueueEntity operation = operation(minutesAgo(1), "node1");
+      operation.addNode("node2");
+      indexingQueueDAO.update(operation);
+      operation(minutesAgo(1), "node1");
+
+      assertEquals(Set.of("node1", "node2"), indexingQueueDAO.findNodeNames());
+   }
+
+   private void removeTheServers()
+   {
+      indexingQueueDAO.findServers().keySet().forEach(indexingQueueDAO::removeServer);
+   }
+
+   private static void forgetThePurge(EntityManager entityManager)
+   {
+      entityManager.getTransaction().begin();
+      entityManager.createQuery("DELETE FROM JCRIndexingPurge purge").executeUpdate();
+      entityManager.getTransaction().commit();
+      entityManager.clear();
    }
 
    private JCRIndexQueueEntity operation(Calendar queuedAt, String node)
