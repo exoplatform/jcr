@@ -868,6 +868,23 @@ public class TestISPNLockUpgradeClaim
    }
 
    @Test
+   public void testAReservedRowAddedWhoseAnswerIsLostIsNotTakenForAnotherNodes() throws Exception
+   {
+      execute("CREATE TABLE " + lockTable + legacyTable);
+      AtomicBoolean lost = new AtomicBoolean();
+      // A node that took its own row for another node's claim would wait, and stop since it is asked to
+      ISPNLockUpgrade upgrade = new ISPNLockUpgrade(workspace,
+         oneAtATime(losingTheConnection(dataSource, "INSERT INTO " + claimTable, true, lost)), dataSource, table,
+         this::release, () -> true, STALE_AFTER, POLL_INTERVAL, ISPNLockUpgrade.BATCH_SIZE);
+
+      assertTrue(upgrade.run());
+
+      assertTrue(lost.get());
+      assertEquals(List.of(List.of("node1", "node2")), releases);
+      assertFalse(tableExists(claimTable));
+   }
+
+   @Test
    public void testAHeartbeatAnotherNodeWroteAtTheSameTimeIsNotThisNodes() throws Exception
    {
       execute("CREATE TABLE " + claimTable + legacyTable);

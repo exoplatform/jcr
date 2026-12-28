@@ -459,9 +459,8 @@ class ISPNLockUpgrade
       return "ALTER TABLE " + table + " RENAME TO " + newName;
    }
 
-   private void insertClaim(Connection connection, String claimTable) throws SQLException
+   private void insertClaim(Connection connection, String claimTable, long now) throws SQLException
    {
-      long now = System.currentTimeMillis();
       try (PreparedStatement insert = connection.prepareStatement("INSERT INTO " + claimTable + " ("
          + table.idColumnName() + ", " + table.dataColumnName() + ", " + table.timestampColumnName()
          + ") VALUES (?, ?, ?)"))
@@ -478,7 +477,8 @@ class ISPNLockUpgrade
     * Adds the reserved row to a claim table left without one, unless another node added it meanwhile. A claim table
     * with the segment column is no claim but the new store: a node that read the old table before another node upgraded
     * it renamed the store created since under the same name. The store gets its name back, unless another node created
-    * a store under that name meanwhile.
+    * a store under that name meanwhile. The database may have added the row before its answer was lost: a failed insert
+    * counts as done when the reserved row holds this node and the new heartbeat.
     */
    private boolean insertClaimUnlessPresent(HeldConnection held, String lockTable, String claimTable)
       throws SQLException, RepositoryException
@@ -488,16 +488,24 @@ class ISPNLockUpgrade
          renameBack(held.connection, claimTable, lockTable);
          return false;
       }
+      long now = System.currentTimeMillis();
       try
       {
-         insertClaim(held.connection, claimTable);
+         insertClaim(held.connection, claimTable, now);
          return true;
       }
       catch (SQLException e)
       {
-         if (readHeartbeat(held, claimTable) == null)
+         Long claimed = readHeartbeat(held, claimTable);
+         if (claimed == null)
          {
             throw e;
+         }
+         // The read of the reserved row takes its own connection, and a pool may have one left only
+         held.close();
+         if (claimed == now && isWritten(claimTable, now))
+         {
+            return true;
          }
          LOG.debug("The claim {} was taken by another node", claimTable, e);
          return false;
