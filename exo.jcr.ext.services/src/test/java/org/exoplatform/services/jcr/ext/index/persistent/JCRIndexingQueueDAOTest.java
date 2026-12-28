@@ -57,6 +57,8 @@ public class JCRIndexingQueueDAOTest extends BaseStandaloneTest
    @Override
    protected void tearDown() throws Exception
    {
+      // The next classes read the same queue: an operation of an unknown workspace would stop them
+      indexingQueueDAO.deleteAll();
       RequestLifeCycle.end();
       super.tearDown();
    }
