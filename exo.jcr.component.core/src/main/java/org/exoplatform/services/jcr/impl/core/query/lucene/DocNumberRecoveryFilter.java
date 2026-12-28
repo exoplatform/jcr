@@ -46,6 +46,11 @@ public class DocNumberRecoveryFilter extends AbstractRecoveryFilter
    protected RPCService rpcService;
 
    /**
+    * How long the number of documents of the coordinator is waited for, in ms.
+    */
+   private static final long QUESTION_TIMEOUT = 30000;
+
+   /**
     * @param searchIndex
     */
    public DocNumberRecoveryFilter(SearchIndex searchIndex)
@@ -99,7 +104,7 @@ public class DocNumberRecoveryFilter extends AbstractRecoveryFilter
       {
          if (!rpcService.isCoordinator())
          {
-            Integer docsNumber = (Integer)rpcService.executeCommandOnCoordinator(getDocsNumCommand, true);
+            Integer docsNumber = (Integer)rpcService.executeCommandOnCoordinator(getDocsNumCommand, QUESTION_TIMEOUT);
             if (docsNumber == null)
             {
                LOG.warn("The coordinator gives no number of documents, the index of this node is kept");
@@ -112,17 +117,11 @@ public class DocNumberRecoveryFilter extends AbstractRecoveryFilter
          // if current node is coordinator
          return false;
       }
-      catch (SecurityException e)
+      catch (SecurityException | RPCException | IOException e)
       {
-         throw new RepositoryException(e.getMessage(), e);
-      }
-      catch (RPCException e)
-      {
-         throw new RepositoryException(e.getMessage(), e);
-      }
-      catch (IOException e)
-      {
-         throw new RepositoryException(e.getMessage(), e);
+         // An index is not replaced, nor a start failed, because a count is unknown
+         LOG.warn("The number of documents of the coordinator can't be compared, the index of this node is kept", e);
+         return false;
       }
    }
 

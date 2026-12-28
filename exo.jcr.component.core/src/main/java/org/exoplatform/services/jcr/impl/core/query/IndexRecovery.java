@@ -85,6 +85,15 @@ public interface IndexRecovery
    public boolean checkIndexReady() throws RepositoryException;
 
    /**
+    * Same question, which waits no longer than the given time for its answer.
+    *
+    * @param timeout how long to wait for the answer, in ms
+    * @return true if the index can be retrieved
+    * @throws RepositoryException if error occurs, no answer in time included
+    */
+   public boolean checkIndexReady(long timeout) throws RepositoryException;
+
+   /**
     * Frees resources associated with index recovery.
     */
    public void close();

@@ -18,6 +18,7 @@ package org.exoplatform.services.jcr.impl.core.query;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.after;
 import static org.mockito.Mockito.doAnswer;
@@ -27,21 +28,29 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.Serializable;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.jcr.RepositoryException;
 
@@ -49,9 +58,12 @@ import junit.framework.TestCase;
 
 import org.exoplatform.services.jcr.impl.core.query.lucene.MultiIndex;
 import org.exoplatform.services.jcr.impl.core.query.lucene.SearchIndex;
+import org.exoplatform.services.jcr.impl.util.io.DirectoryHelper;
+import org.mockito.stubbing.Answer;
 import org.exoplatform.services.rpc.RPCException;
 import org.exoplatform.services.rpc.RPCService;
 import org.exoplatform.services.rpc.RemoteCommand;
+import org.exoplatform.services.rpc.jgv3.RPCServiceImpl;
 
 /**
  * The copy of an index another node asks for is made of the index's files: the
@@ -72,11 +84,7 @@ public class TestIndexRecoveryCopy extends TestCase
    @Override
    protected void tearDown() throws Exception
    {
-      for (File file : indexDirectory.listFiles())
-      {
-         Files.delete(file.toPath());
-      }
-      Files.delete(indexDirectory.toPath());
+      DirectoryHelper.removeDirectory(indexDirectory);
       super.tearDown();
    }
 
@@ -442,9 +450,252 @@ public class TestIndexRecoveryCopy extends TestCase
       assertFalse(online.get());
    }
 
+   public void testEachQuestionToTheCoordinatorHasItsLimit() throws Exception
+   {
+      Map<String, Object> limits = new HashMap<>();
+      IndexRecoveryImpl recovery =
+         recoveryFrom(coordinator(mock(RPCServiceImpl.class), new ArrayList<>(), limits, new byte[]{1}));
+
+      recovery.checkIndexReady(30000);
+      try (InputStream copy = recovery.getIndexFolderInZip())
+      {
+         while (copy.read(new byte[10]) > 0)
+         {
+         }
+      }
+
+      assertEquals(30000L, limits.get("checkIndexIsReady"));
+      // asked to tell which coordinator the copy waits for
+      assertEquals(30000L, limits.get("getCoordinatorAddress"));
+      // The coordinator packs its whole index in this call
+      assertEquals(Boolean.TRUE, limits.get("prepareIndexesForCopy"));
+      assertEquals(60000L, limits.get("getAllIndexes"));
+      assertEquals(30000L, limits.get("cleanupIndexesAfterCopy"));
+   }
+
+   /**
+    * The rsync strategy has no second try: its questions wait as long as a
+    * synchronous call does, a limit would have the index built where it waited.
+    */
+   public void testTheQuestionsOfTheRsyncStrategyHaveNoLimitOfTheirOwn() throws Exception
+   {
+      Map<String, Object> limits = new HashMap<>();
+      IndexRecoveryImpl recovery =
+         recoveryFrom(coordinator(mock(RPCServiceImpl.class), new ArrayList<>(), limits));
+
+      assertTrue(recovery.checkIndexReady());
+      assertEquals("10.0.0.1", recovery.getCoordinatorAddress());
+
+      assertEquals(Boolean.TRUE, limits.get("checkIndexIsReady"));
+      assertEquals(Boolean.TRUE, limits.get("getCoordinatorAddress"));
+   }
+
+   public void testAPieceOfAFileHasItsLimit() throws Exception
+   {
+      Map<String, Object> limits = new HashMap<>();
+      IndexRecoveryImpl recovery =
+         recoveryFrom(coordinator(mock(RPCService.class), new ArrayList<>(), limits, new byte[]{1}));
+
+      recovery.getIndexFile("_0/segments");
+
+      assertEquals(60000L, limits.get("getIndexFile"));
+      // A file of the index is not a copy the coordinator made for this node
+      assertFalse(limits.containsKey("cleanupIndexesAfterCopy"));
+   }
+
+   public void testACopyThatCannotBePackedLeavesNoFile() throws Throwable
+   {
+      // an empty folder can't be packed
+      for (File file : indexDirectory.listFiles())
+      {
+         DirectoryHelper.removeDirectory(file);
+      }
+      Set<String> before = copies();
+
+      try
+      {
+         prepareIndexesForCopy(searchManager(mock(MultiIndex.class), IndexerIoMode.READ_WRITE))
+            .execute(new Serializable[0]);
+         fail("The packing must fail");
+      }
+      catch (IOException e)
+      {
+         Set<String> left = copies();
+         left.removeAll(before);
+         assertEquals(Collections.emptySet(), left);
+      }
+   }
+
+   /**
+    * A flush of the coordinator adds an index while the copy is packed: the list
+    * in the copy names no index the copy lacks, and the node that asked accepts it.
+    */
+   public void testAnIndexAddedWhileTheCopyIsPackedIsNotNamedInIt() throws Throwable
+   {
+      writeList("_0");
+      Files.createDirectory(new File(indexDirectory, "_0").toPath());
+      SearchManager searchManager = searchManager(mock(MultiIndex.class), IndexerIoMode.READ_WRITE);
+      // the flush comes right after the folder is listed
+      when(searchManager.getIndexDirectory()).thenReturn(new File(indexDirectory.getPath())
+      {
+         @Override
+         public String[] list()
+         {
+            String[] names = super.list();
+            new File(indexDirectory, "_1").mkdir();
+            writeList("_0", "_1");
+            return names;
+         }
+      });
+
+      String zipName = (String)prepareIndexesForCopy(searchManager).execute(new Serializable[0]);
+
+      File zip = new File(System.getProperty("java.io.tmpdir"), zipName);
+      File received = Files.createTempDirectory("received").toFile();
+      try (InputStream copied = new FileInputStream(zip))
+      {
+         IndexRecovery asked = mock(IndexRecovery.class);
+         when(asked.checkIndexReady(anyLong())).thenReturn(true);
+         when(asked.getIndexFolderInZip()).thenReturn(copied);
+         IndexCopyFromCoordinator copy =
+            new IndexCopyFromCoordinator(asked, mock(RPCService.class), false, received, "indexes");
+         copy.retryPause = 10;
+
+         assertTrue(copy.copy());
+
+         assertTrue(new File(received, "_0").isDirectory());
+         assertFalse(new File(received, "_1").exists());
+         assertTrue(Arrays.equals(list("_0"), Files.readAllBytes(new File(received, "indexes").toPath())));
+      }
+      finally
+      {
+         DirectoryHelper.removeDirectory(received);
+         Files.delete(zip.toPath());
+      }
+   }
+
+   public void testAPieceThatDoesNotComeIsAskedAgain() throws Exception
+   {
+      RPCService rpcService = coordinator(new ArrayList<>(), new byte[0]);
+      AtomicInteger asked = new AtomicInteger();
+      when(rpcService.executeCommandOnCoordinator(any(), anyLong(), any(Serializable[].class))).thenAnswer(invocation -> {
+         if (asked.incrementAndGet() < 3)
+         {
+            throw new RPCException("No answer");
+         }
+         return asked.get() == 3 ? new byte[]{1, 2} : null;
+      });
+
+      try (InputStream copy = recoveryFrom(rpcService).getIndexFolderInZip())
+      {
+         assertEquals(2, copy.read(new byte[10]));
+      }
+   }
+
+   public void testAPieceThatNeverComesFailsTheCopyAfterThreeTimes() throws Exception
+   {
+      RPCService rpcService = coordinator(new ArrayList<>());
+      AtomicInteger pieces = new AtomicInteger();
+      when(rpcService.executeCommandOnCoordinator(any(), anyLong(), any(Serializable[].class))).thenAnswer(invocation -> {
+         if (((RemoteCommand)invocation.getArgument(0)).getId().contains("-getAllIndexes-"))
+         {
+            pieces.incrementAndGet();
+            throw new RPCException("No answer");
+         }
+         return true;
+      });
+
+      try
+      {
+         recoveryFrom(rpcService).getIndexFolderInZip();
+         fail("The copy must fail");
+      }
+      catch (RepositoryException e)
+      {
+         assertEquals(3, pieces.get());
+      }
+   }
+
+   private void writeList(String... names)
+   {
+      try
+      {
+         Files.write(new File(indexDirectory, "indexes").toPath(), list(names));
+      }
+      catch (IOException e)
+      {
+         throw new UncheckedIOException(e);
+      }
+   }
+
+   /**
+    * The file which lists the indexes of an index folder.
+    */
+   private static byte[] list(String... names) throws IOException
+   {
+      ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+      try (DataOutputStream out = new DataOutputStream(bytes))
+      {
+         // the counter of the next index name, then the names
+         out.writeInt(10);
+         out.writeInt(names.length);
+         for (String name : names)
+         {
+            out.writeUTF(name);
+         }
+      }
+      return bytes.toByteArray();
+   }
+
+   private static Set<String> copies()
+   {
+      String[] names = new File(System.getProperty("java.io.tmpdir"))
+         .list((folder, name) -> name.startsWith("jcr") && name.endsWith("indexes"));
+      return new HashSet<>(Arrays.asList(names));
+   }
+
+   public void testTheWaitForThePreparationOfACopyIsTold() throws Exception
+   {
+      CountDownLatch told = new CountDownLatch(1);
+      AtomicInteger tellings = new AtomicInteger();
+      RPCService rpcService = mock(RPCService.class);
+      when(rpcService.executeCommandOnCoordinator(any(), anyBoolean(), any(Serializable[].class))).thenAnswer(invocation -> {
+         assertTrue("The wait must be told", told.await(10, TimeUnit.SECONDS));
+         return "copy.zip";
+      });
+      IndexRecoveryImpl recovery =
+         new IndexRecoveryImpl(rpcService, searchManager(mock(MultiIndex.class), IndexerIoMode.READ_WRITE))
+         {
+            @Override
+            void stillPreparing(String coordinator, long elapsed)
+            {
+               super.stillPreparing(coordinator, elapsed);
+               tellings.incrementAndGet();
+               told.countDown();
+            }
+         };
+      recovery.preparationNoticePeriod = 10;
+
+      try
+      {
+         // the coordinator then gives no piece
+         recovery.getIndexFolderInZip();
+         fail("A copy that gives nothing must be refused");
+      }
+      catch (RepositoryException e)
+      {
+         // a telling that was running as the answer came has ended
+         Thread.sleep(50);
+         int told10 = tellings.get();
+         Thread.sleep(200);
+         assertEquals("Nothing is told once the coordinator has answered", told10, tellings.get());
+      }
+   }
+
    public void testACopyWhoseFirstPieceIsNullIsRefused() throws Exception
    {
-      IndexRecoveryImpl recovery = recoveryFrom(coordinator(new ArrayList<>()));
+      List<String> commands = new ArrayList<>();
+      IndexRecoveryImpl recovery = recoveryFrom(coordinator(commands));
 
       try
       {
@@ -454,6 +705,8 @@ public class TestIndexRecoveryCopy extends TestCase
       catch (RepositoryException e)
       {
          assertTrue(e.getMessage(), e.getMessage().contains("copy.zip"));
+         assertEquals("The coordinator deletes the copy no stream will close",
+                      "cleanupIndexesAfterCopy", commands.get(commands.size() - 1));
       }
    }
 
@@ -569,22 +822,39 @@ public class TestIndexRecoveryCopy extends TestCase
     */
    private static RPCService coordinator(List<String> commands, byte[]... pieces) throws Exception
    {
+      return coordinator(mock(RPCService.class), commands, new HashMap<>(), pieces);
+   }
+
+   /**
+    * As above, which keeps how each command was asked: its limit, or whether its
+    * answer was waited for without one.
+    */
+   private static RPCService coordinator(RPCService rpcService,
+                                         List<String> commands,
+                                         Map<String, Object> limits,
+                                         byte[]... pieces) throws Exception
+   {
       Deque<byte[]> left = new ArrayDeque<>(Arrays.asList(pieces));
-      RPCService rpcService = mock(RPCService.class);
       when(rpcService.registerCommand(any())).thenAnswer(invocation -> invocation.getArgument(0));
-      when(rpcService.executeCommandOnCoordinator(any(), anyBoolean(), any(Serializable[].class))).thenAnswer(invocation -> {
+      Answer<Object> answer = invocation -> {
          String command = ((RemoteCommand)invocation.getArgument(0)).getId().split("-")[1];
          commands.add(command);
+         limits.put(command, invocation.getArgument(1));
          switch (command)
          {
             case "prepareIndexesForCopy":
                return "copy.zip";
+            case "getCoordinatorAddress":
+               return "10.0.0.1";
             case "getAllIndexes":
+            case "getIndexFile":
                return left.poll();
             default:
                return true;
          }
-      });
+      };
+      when(rpcService.executeCommandOnCoordinator(any(), anyBoolean(), any(Serializable[].class))).thenAnswer(answer);
+      when(rpcService.executeCommandOnCoordinator(any(), anyLong(), any(Serializable[].class))).thenAnswer(answer);
       return rpcService;
    }
 

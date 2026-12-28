@@ -23,18 +23,28 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 
+import java.io.DataOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.Serializable;
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -55,12 +65,19 @@ import org.jgroups.util.RspList;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+import org.mockito.Answers;
 
 import org.exoplatform.commons.utils.PropertyManager;
 import org.exoplatform.container.ExoContainerContext;
 import org.exoplatform.container.configuration.ConfigurationManagerImpl;
 import org.exoplatform.container.xml.InitParams;
 import org.exoplatform.container.xml.ValueParam;
+import org.exoplatform.services.jcr.impl.core.query.IndexCopyFromCoordinator;
+import org.exoplatform.services.jcr.impl.core.query.IndexRecovery;
+import org.exoplatform.services.jcr.impl.core.query.IndexRecoveryImpl;
+import org.exoplatform.services.jcr.impl.core.query.SearchManager;
+import org.exoplatform.services.jcr.impl.core.query.lucene.SearchIndex;
+import org.exoplatform.services.jcr.impl.util.io.DirectoryHelper;
 import org.exoplatform.services.ispn.ClusterJavaSerializationMarshaller;
 import org.exoplatform.services.rpc.RPCException;
 import org.exoplatform.services.rpc.RemoteCommand;
@@ -472,6 +489,172 @@ public class RPCServiceImplTest
          held.countDown();
          caller.shutdownNow();
       }
+   }
+
+   @Test(timeout = 90000)
+   public void testACoordinatorThatDoesNotAnswerEndsTheCallAtItsLimit() throws Exception
+   {
+      // as by default, where a call has no limit
+      askingNodeWith(valueParam("jgroups-default-timeout", "0"));
+      CountDownLatch held = new CountDownLatch(1);
+      File folder = Files.createTempDirectory("node").toFile();
+      try
+      {
+         // the coordinator does not answer whether its index is ready
+         recovery(node1, folder, () -> {
+            held.await();
+            return true;
+         });
+         IndexRecovery recovery2 = recovery(node2, folder);
+         startNodes();
+
+         long start = System.currentTimeMillis();
+         try
+         {
+            // the question of the copy, which has a limit
+            recovery2.checkIndexReady(30000);
+            fail("A question that gets no answer must end");
+         }
+         catch (RepositoryException e)
+         {
+            long elapsed = System.currentTimeMillis() - start;
+            assertTrue("Ended after " + elapsed + " ms", elapsed >= 30000 && elapsed < 60000);
+         }
+      }
+      finally
+      {
+         held.countDown();
+         DirectoryHelper.removeDirectory(folder);
+      }
+   }
+
+   @Test(timeout = 120000)
+   public void testACopyCutByTheDepartureOfTheCoordinatorIsAskedToTheNewOne() throws Exception
+   {
+      ports = freePorts(3);
+      node1 = new Node("node1", ports[0], ports);
+      node2 = new Node("node2", ports[1], ports);
+      Node node3 = new Node("node3", ports[2], ports);
+      File folder1 = indexFolder("of node1");
+      File folder2 = indexFolder("of node2");
+      File folder3 = Files.createTempDirectory("node3").toFile();
+      try
+      {
+         recovery(node1, folder1);
+         recovery(node2, folder2);
+         IndexRecovery recovery3 = recovery(node3, folder3);
+         startNodes(node1, node2, node3);
+
+         assertTrue(copyAsTheCoordinatorLeaves(recovery3, node3, folder3, node2, node3).copy());
+
+         assertArrayEquals(Files.readAllBytes(new File(folder2, "indexes").toPath()),
+                           Files.readAllBytes(new File(folder3, "indexes").toPath()));
+         assertArrayEquals(Files.readAllBytes(new File(folder2, "_0/segments").toPath()),
+                           Files.readAllBytes(new File(folder3, "_0/segments").toPath()));
+      }
+      finally
+      {
+         DirectoryHelper.removeDirectory(folder1);
+         DirectoryHelper.removeDirectory(folder2);
+         DirectoryHelper.removeDirectory(folder3);
+      }
+   }
+
+   @Test(timeout = 120000)
+   public void testANodeLeftAloneByTheCoordinatorAsksNoOtherCopy() throws Exception
+   {
+      File folder1 = indexFolder("of node1");
+      File folder2 = Files.createTempDirectory("node2").toFile();
+      try
+      {
+         recovery(node1, folder1);
+         IndexRecovery recovery2 = recovery(node2, folder2);
+         startNodes();
+
+         try
+         {
+            copyAsTheCoordinatorLeaves(recovery2, node2, folder2, node2).copy();
+            fail("The index must then be built from the content");
+         }
+         catch (IOException e)
+         {
+            assertFalse(new File(folder2, "indexes").exists());
+         }
+      }
+      finally
+      {
+         DirectoryHelper.removeDirectory(folder1);
+         DirectoryHelper.removeDirectory(folder2);
+      }
+   }
+
+   /**
+    * An index folder whose segments take more than one piece of a copy.
+    */
+   private static File indexFolder(String owner) throws IOException
+   {
+      File folder = Files.createTempDirectory("index").toFile();
+      // the list of its indexes: a counter which tells the folders apart, then "_0"
+      try (DataOutputStream list = new DataOutputStream(new FileOutputStream(new File(folder, "indexes"))))
+      {
+         list.writeInt(owner.hashCode());
+         list.writeInt(1);
+         list.writeUTF("_0");
+      }
+      byte[] segments = new byte[3 * IndexRecoveryImpl.BUFFER_SIZE];
+      new Random(owner.hashCode()).nextBytes(segments);
+      new File(folder, "_0").mkdirs();
+      Files.write(new File(folder, "_0/segments").toPath(), segments);
+      return folder;
+   }
+
+   private static IndexRecoveryImpl recovery(Node node, File folder) throws Exception
+   {
+      return recovery(node, folder, () -> true);
+   }
+
+   private static IndexRecoveryImpl recovery(Node node, File folder, Callable<Boolean> online) throws Exception
+   {
+      SearchIndex handler = mock(SearchIndex.class);
+      SearchManager searchManager = mock(SearchManager.class, invocation -> switch (invocation.getMethod().getName())
+      {
+         case "getIndexDirectory" -> folder;
+         case "getWsId" -> "ws";
+         case "getHandler" -> handler;
+         case "isOnline" -> online.call();
+         default -> Answers.RETURNS_DEFAULTS.answer(invocation);
+      });
+      return new IndexRecoveryImpl(node, searchManager);
+   }
+
+   /**
+    * A copy during which the first node, the coordinator, leaves once the first
+    * piece is received, and the others have seen it leave.
+    */
+   private IndexCopyFromCoordinator copyAsTheCoordinatorLeaves(IndexRecovery recovery,
+                                                               Node asking,
+                                                               File folder,
+                                                               Node... others) throws Exception
+   {
+      IndexRecovery leaving = mock(IndexRecovery.class, delegatesTo(recovery));
+      AtomicBoolean left = new AtomicBoolean();
+      doAnswer(invocation -> {
+         InputStream copy = recovery.getIndexFolderInZip();
+         if (left.compareAndSet(false, true))
+         {
+            node1.stop();
+            for (Node node : others)
+            {
+               for (int i = 0; i < 100 && node.memberCount() > others.length; i++)
+               {
+                  Thread.sleep(100);
+               }
+               assertEquals(others.length, node.memberCount());
+            }
+         }
+         return copy;
+      }).when(leaving).getIndexFolderInZip();
+      return new IndexCopyFromCoordinator(leaving, asking, true, folder, "indexes");
    }
 
    private void startNodes() throws InterruptedException

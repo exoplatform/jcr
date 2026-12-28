@@ -17,7 +17,8 @@
 package org.exoplatform.services.jcr.impl.core.query.lucene;
 
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -26,6 +27,7 @@ import java.io.Serializable;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.exoplatform.services.jcr.impl.core.query.QueryHandlerContext;
+import org.exoplatform.services.rpc.RPCException;
 import org.exoplatform.services.rpc.RPCService;
 import org.exoplatform.services.rpc.RemoteCommand;
 import org.mockito.ArgumentCaptor;
@@ -45,7 +47,7 @@ public class TestDocNumberRecoveryFilter extends TestCase
       verify(coordinatorService).registerCommand(count.capture());
 
       RPCService rpcService = mock(RPCService.class);
-      when(rpcService.executeCommandOnCoordinator(any(), anyBoolean(), any(Serializable[].class)))
+      when(rpcService.executeCommandOnCoordinator(any(), eq(30000L), any(Serializable[].class)))
          .thenAnswer(invocation -> count.getValue().execute(new Serializable[0]));
       MultiIndex index = mock(MultiIndex.class);
       when(index.numDocs()).thenReturn(5);
@@ -68,6 +70,22 @@ public class TestDocNumberRecoveryFilter extends TestCase
 
       when(coordinatorIndex.numDocs()).thenReturn(0);
       assertFalse("An index not built yet", filter.accept());
+   }
+
+   public void testAnIndexIsKeptWhenTheCountOfTheCoordinatorDoesNotCome() throws Exception
+   {
+      RPCService rpcService = mock(RPCService.class);
+      DocNumberRecoveryFilter filter = new DocNumberRecoveryFilter(searchIndex(rpcService, mock(MultiIndex.class)));
+
+      doReturn(5).when(rpcService).executeCommandOnCoordinator(any(), eq(30000L), any(Serializable[].class));
+      assertTrue("Another count asks for another index", filter.accept());
+
+      // no answer in time
+      doReturn(null).when(rpcService).executeCommandOnCoordinator(any(), eq(30000L), any(Serializable[].class));
+      assertFalse(filter.accept());
+      when(rpcService.executeCommandOnCoordinator(any(), eq(30000L), any(Serializable[].class)))
+         .thenThrow(new RPCException("No answer"));
+      assertFalse(filter.accept());
    }
 
    private static SearchIndex searchIndex(RPCService rpcService, MultiIndex index)
