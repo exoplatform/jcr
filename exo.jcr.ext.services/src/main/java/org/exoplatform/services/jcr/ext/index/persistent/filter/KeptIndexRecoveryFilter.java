@@ -66,9 +66,13 @@ public class KeptIndexRecoveryFilter extends DocNumberRecoveryFilter {
       Object answer = rpcService.executeCommandOnCoordinator(getDocsNumCommand, COORDINATOR_ANSWER_MILLIS);
       Object own = getDocsNumCommand.execute(new Serializable[0]);
       if (answer instanceof Integer coordinators && own instanceof Integer documents && !coordinators.equals(documents)) {
-        // A copy is advised only when it would give this server more
-        String advice = documents < coordinators ? ": if a later start says so again, stop this server, remove this folder"
-            + " and start it, to copy the coordinator's index" : "";
+        // A new index is advised only when it would give this server more
+        String advice = "";
+        if (documents < coordinators) {
+          String outcome = SearchIndex.INDEX_RECOVERY_MODE_FROM_COORDINATOR.equals(searchIndex.getIndexRecoveryMode()) ?
+              "to copy the coordinator's index" : "to index the repository again";
+          advice = ": if a later start says so again, stop this server, remove this folder and start it, " + outcome;
+        }
         LOG.warn("The index {} holds {} documents, the coordinator's {}. Documents being written make them differ for a moment{}",
                  context.getIndexDirectory(),
                  documents,

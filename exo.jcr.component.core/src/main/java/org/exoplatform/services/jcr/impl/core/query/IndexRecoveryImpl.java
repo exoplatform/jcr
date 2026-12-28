@@ -17,6 +17,7 @@
 package org.exoplatform.services.jcr.impl.core.query;
 
 import org.exoplatform.services.jcr.config.RepositoryConfigurationException;
+import org.exoplatform.services.jcr.impl.core.query.lucene.IndexInfos;
 import org.exoplatform.services.jcr.impl.core.query.lucene.OfflinePersistentIndex;
 import org.exoplatform.services.jcr.impl.core.query.lucene.SearchIndex;
 import org.exoplatform.services.jcr.impl.util.io.DirectoryHelper;
@@ -64,6 +65,18 @@ public class IndexRecoveryImpl implements IndexRecovery, TopologyChangeListener
    public static final int BUFFER_SIZE = 1024 * 1024;
 
    /**
+    * How long one request to a coordinator waits for the answer of a short question, in ms. A change of
+    * coordinator starts the limit again.
+    */
+   static final long QUESTION_TIMEOUT = 30000;
+
+   /**
+    * How long one request to a coordinator for a piece of a copy waits, in ms. A change of coordinator
+    * starts the limit again.
+    */
+   static final long PIECE_TIMEOUT = 60000;
+
+   /**
     * The service for executing commands on all nodes of cluster.
     */
    protected final RPCService rpcService;
@@ -105,6 +118,11 @@ public class IndexRecoveryImpl implements IndexRecovery, TopologyChangeListener
    private List<File> indexesZipFiles = Collections.synchronizedList(new ArrayList<>());
 
    private final AtomicInteger copiesBeingPrepared = new AtomicInteger();
+
+   /**
+    * How many times a piece of a copy is asked before the copy fails.
+    */
+   static final int PIECE_TRIES = 3;
 
    /**
     * Remote command to switch index between RO/RW state.
@@ -244,7 +262,9 @@ public class IndexRecoveryImpl implements IndexRecovery, TopologyChangeListener
           try {
             flushBeforeCopy();
             File indexesZipFile = File.createTempFile("jcr", "indexes");
-            DirectoryHelper.compressDirectory(indexDirectory, indexesZipFile);
+            // The list of indexes first, right after the flush: a list packed after an index
+            // was added would name an index the copy lacks
+            DirectoryHelper.compressDirectory(indexDirectory, indexesZipFile, IndexInfos.DEFALUT_NAME);
             indexesZipFiles.add(indexesZipFile);
             return indexesZipFile.getName();
           } finally {
@@ -506,9 +526,29 @@ public class IndexRecoveryImpl implements IndexRecovery, TopologyChangeListener
     */
    public boolean checkIndexReady() throws RepositoryException
    {
+      // No limit of its own: as long as a synchronous call waits
+      return askWhetherIndexReady(null);
+   }
+
+   /**
+    * {@inheritDoc}
+    */
+   public boolean checkIndexReady(long timeout) throws RepositoryException
+   {
+      return askWhetherIndexReady(timeout);
+   }
+
+   /**
+    * @param limit how long one request to a coordinator waits for the answer in ms, a change of coordinator
+    *         starting it again; null to wait as long as a synchronous call does
+    */
+   private boolean askWhetherIndexReady(Long limit) throws RepositoryException
+   {
       try
       {
-         return (Boolean)rpcService.executeCommandOnCoordinator(checkIndexReady, true);
+         Object ready = limit == null ? rpcService.executeCommandOnCoordinator(checkIndexReady, true)
+            : rpcService.executeCommandOnCoordinator(checkIndexReady, limit.longValue());
+         return Boolean.TRUE.equals(ready);
       }
       catch (SecurityException e)
       {
@@ -612,9 +652,9 @@ public class IndexRecoveryImpl implements IndexRecovery, TopologyChangeListener
 
       private void readNext() throws RPCException {
         if (this.allIndexData) {
-          this.buffer = (byte[]) rpcService.executeCommandOnCoordinator(getAllIndexes, true, filePath, fileOffset);
+          this.buffer = askPiece(getAllIndexes);
         } else if (StringUtils.isNotBlank(filePath)) {
-          this.buffer = (byte[]) rpcService.executeCommandOnCoordinator(getIndexFile, true, filePath, fileOffset);
+          this.buffer = askPiece(getIndexFile);
         }
   
         if (buffer != null) {
@@ -623,12 +663,29 @@ public class IndexRecoveryImpl implements IndexRecovery, TopologyChangeListener
         }
       }
 
+      /**
+       * Asks for the piece at the current offset, again when no answer comes: the
+       * call only reads, and a new copy would start from the beginning.
+       */
+      private byte[] askPiece(RemoteCommand command) throws RPCException {
+        for (int attempt = 1;; attempt++) {
+          try {
+            return (byte[]) rpcService.executeCommandOnCoordinator(command, PIECE_TIMEOUT, filePath, fileOffset);
+          } catch (RPCException e) {
+            if (attempt == PIECE_TRIES) {
+              throw e;
+            }
+            log.warn("A piece of {} didn't come from the coordinator, it is asked again: {}", filePath, e.getMessage());
+          }
+        }
+      }
+
       @Override
       public void close() throws IOException {
         super.close();
         if (this.allIndexData) {
           try {
-            rpcService.executeCommandOnCoordinator(cleanupIndexesAfterCopy, true, filePath);
+            rpcService.executeCommandOnCoordinator(cleanupIndexesAfterCopy, QUESTION_TIMEOUT, filePath);
           } catch (RPCException e) {
             throw new IOException("Error cleaning recovered file index from coordinator", e);
           }

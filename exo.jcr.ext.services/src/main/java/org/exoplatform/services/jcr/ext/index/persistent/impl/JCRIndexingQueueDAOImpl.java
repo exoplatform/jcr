@@ -34,6 +34,12 @@ import org.exoplatform.services.jcr.ext.index.persistent.api.JCRIndexingServer;
 import org.exoplatform.services.jcr.ext.index.persistent.entity.JCRIndexPurgeEntity;
 import org.exoplatform.services.jcr.ext.index.persistent.entity.JCRIndexQueueEntity;
 
+/**
+ * Its transactional methods keep {@code @ExoTransactional}, deprecated for new
+ * code: {@code @ContainerTransactional(atomic = true)} rolls back what a method
+ * wrote before it threw, where this one commits it, and opens a request lifecycle
+ * around the call
+ */
 public class JCRIndexingQueueDAOImpl extends GenericDAOJPAImpl<JCRIndexQueueEntity, Long> implements JCRIndexingQueueDAO {
 
   private static final String CLUSTER_NODE_NAME = "clusterNodeName";

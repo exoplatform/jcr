@@ -28,8 +28,14 @@ import java.util.zip.ZipFile;
 
 import javax.jcr.RepositoryException;
 
+import org.apache.lucene.index.IndexReader;
+import org.apache.lucene.store.Directory;
+import org.apache.lucene.store.FSDirectory;
+
+import org.exoplatform.services.jcr.ext.index.persistent.filter.KeptIndexRecoveryFilter;
 import org.exoplatform.services.jcr.impl.core.query.IndexRecovery;
 import org.exoplatform.services.jcr.impl.core.query.QueryHandlerContext;
+import org.exoplatform.services.jcr.impl.core.query.lucene.IndexInfos;
 import org.exoplatform.services.jcr.impl.util.io.DirectoryHelper;
 import org.exoplatform.services.log.ExoLogger;
 import org.exoplatform.services.log.Log;
@@ -37,7 +43,7 @@ import org.exoplatform.services.log.Log;
 /**
  * Replaces a search index, before it is opened, by a copy of the cluster
  * coordinator's. The copy is made beside it: the index leaves its place only
- * once a complete copy is there to take it
+ * once a copy that holds every index its list names is there to take it
  */
 final class IndexReplacement {
 
@@ -117,7 +123,7 @@ final class IndexReplacement {
 
   private static void receive(QueryHandlerContext context, File copy) throws IOException, RepositoryException {
     IndexRecovery indexRecovery = context.getIndexRecovery();
-    if (!indexRecovery.checkIndexReady()) {
+    if (!indexRecovery.checkIndexReady(KeptIndexRecoveryFilter.COORDINATOR_ANSWER_MILLIS)) {
       throw new IOException("The other server's index can't be copied now");
     }
     Files.createDirectories(copy.toPath());
@@ -143,8 +149,29 @@ final class IndexReplacement {
     new ZipFile(archive).close();
     DirectoryHelper.uncompressDirectory(archive, copy);
     Files.delete(archive.toPath());
-    if (!holdsAnIndex(copy)) {
-      throw new IOException("The copy holds no index");
+    checkWhole(copy);
+  }
+
+  /**
+   * The coordinator packs an index that is in use: the archive may be whole and
+   * lack an index its list names, or hold its folder without the index
+   */
+  private static void checkWhole(File copy) throws IOException {
+    if (!new File(copy, IndexInfos.DEFALUT_NAME).isFile()) {
+      throw new IOException("The copy has no list of indexes");
+    }
+    IndexInfos names = new IndexInfos(IndexInfos.DEFALUT_NAME);
+    try (Directory directory = FSDirectory.open(copy)) {
+      names.setDirectory(directory);
+      names.read();
+    }
+    for (String name : names.getNames()) {
+      // A folder without an index would be opened as a new, empty one
+      try (Directory index = FSDirectory.open(new File(copy, name))) {
+        if (!IndexReader.indexExists(index)) {
+          throw new IOException("The copy lacks the index " + name + " that its list names");
+        }
+      }
     }
   }
 

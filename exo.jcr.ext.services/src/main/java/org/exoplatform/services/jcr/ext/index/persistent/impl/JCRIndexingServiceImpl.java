@@ -75,6 +75,7 @@ import org.exoplatform.services.jcr.ext.index.persistent.api.TransientQueueEntry
 import org.exoplatform.services.jcr.ext.index.persistent.entity.JCRIndexPurgeEntity;
 import org.exoplatform.services.jcr.ext.index.persistent.entity.JCRIndexQueueEntity;
 import org.exoplatform.services.jcr.ext.index.persistent.filter.KeptIndexRecoveryFilter;
+import org.exoplatform.services.jcr.ext.index.persistent.model.PurgedBatch;
 import org.exoplatform.services.jcr.ext.index.persistent.model.QueueIdSample;
 import org.exoplatform.services.jcr.impl.core.query.ChangesFilterListsWrapper;
 import org.exoplatform.services.jcr.impl.core.query.IndexRecovery;
@@ -92,6 +93,12 @@ import org.exoplatform.services.rpc.RemoteCommand;
 import jakarta.persistence.EntityManager;
 import jakarta.servlet.ServletContext;
 
+/**
+ * Its transactional methods keep {@code @ExoTransactional}, deprecated for new
+ * code: {@code @ContainerTransactional(atomic = true)} rolls back what a method
+ * wrote before it threw, where this one commits it, and opens a request lifecycle
+ * around the call
+ */
 public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
 
   public static final String                                  LAST_OPERATION_FILE_NAME              = "lastOperationID";
@@ -756,9 +763,12 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
     Object from = lastPassBeforeMissing != null && lastPassBeforeMissing < missingUpTo ?
                                                                                        Instant.ofEpochMilli(lastPassBeforeMissing) :
                                                                                        "an unknown time";
-    String message = "The index {} lacks indexing operations queued from {} to {}, which were purged from the queue. Restart the"
-        + " server while the cluster's coordinator is a server whose index lacks none, to copy that index."
-        + " When no server's index is complete, only an administrator's rebuild of an index from the repository restores them";
+    String advice = isCopiedFromTheCoordinator(handler) ?
+        "Restart the server while the cluster's coordinator is a server whose index lacks none, to copy that index. When no"
+            + " server's index is complete, only an administrator's rebuild of an index from the repository restores them" :
+        "Its configuration copies no other server's index: only an administrator's rebuild of its index from the repository"
+            + " restores them";
+    String message = "The index {} lacks indexing operations queued from {} to {}, which were purged from the queue. " + advice;
     if (failure == null) {
       LOG.error(message, directory.getAbsolutePath(), from, upTo);
     } else {
@@ -847,19 +857,26 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
   }
 
   /**
+   * @return true when the configuration lets a start copy the coordinator's index,
+   *         which a node that is the coordinator does not do
+   */
+  private static boolean isCopiedFromTheCoordinator(QueryHandler handler) {
+    QueryHandlerContext context = handler.getContext();
+    return context.getRPCService() != null && context.isRecoveryFilterUsed() && context.getIndexRecovery() != null
+        && !(handler instanceof SearchIndex searchIndex
+            && !SearchIndex.INDEX_RECOVERY_MODE_FROM_COORDINATOR.equals(searchIndex.getIndexRecoveryMode()));
+  }
+
+  /**
    * @return true when the start copies another cluster node's index in place of
    *         an empty one, rather than rebuilding it
    */
   private static boolean copiesTheIndexOfAnotherServer(QueryHandler handler) {
-    QueryHandlerContext context = handler.getContext();
-    RPCService rpcService = context.getRPCService();
-    if (rpcService == null || !context.isRecoveryFilterUsed() || context.getIndexRecovery() == null
-        || handler instanceof SearchIndex searchIndex
-            && !SearchIndex.INDEX_RECOVERY_MODE_FROM_COORDINATOR.equals(searchIndex.getIndexRecoveryMode())) {
+    if (!isCopiedFromTheCoordinator(handler)) {
       return false;
     }
     try {
-      return !rpcService.isCoordinator();
+      return !handler.getContext().getRPCService().isCoordinator();
     } catch (RPCException e) {
       LOG.warn("The cluster's coordinator is not known: no index can be copied", e);
       return false;
@@ -967,7 +984,7 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
     if (saved != null && saved.dropped()) {
       // Kept as it is: the next start reads it
       LOG.error("The purge of the indexing queue no longer waits for this server: its search index may lack operations."
-          + " Restart it: its index is then copied from the cluster's coordinator, when that one's lacks none");
+          + " Restart it: its start replaces the index by the coordinator's, or logs how to restore it");
       return null;
     }
     // Nothing is missing once every index is open and none lacks operations: a
@@ -1939,9 +1956,6 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
   }
 
   private record WorkspaceIndex(File directory, BooleanSupplier preparingACopy) {
-  }
-
-  private record PurgedBatch(int read, long lastId, int removed) {
   }
 
 }

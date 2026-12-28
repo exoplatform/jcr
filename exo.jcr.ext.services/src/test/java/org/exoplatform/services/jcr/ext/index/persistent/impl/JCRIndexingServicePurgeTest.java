@@ -227,7 +227,7 @@ public class JCRIndexingServicePurgeTest extends BaseStandaloneTest {
 
     starting().replaceIndexBehindThePurge(copying(index));
 
-    assertTrue(index.exists());
+    assertEquals("own", list(index));
   }
 
   public void testARestoredIndexIsReplacedByACopy() throws Exception {
@@ -256,6 +256,7 @@ public class JCRIndexingServicePurgeTest extends BaseStandaloneTest {
     assertFalse(new File(indexes, index.getName() + ".index-copy").exists());
     assertFalse(new File(indexes, index.getName() + ".former-index").exists());
     assertEquals(Long.valueOf(101), servers().get(THIS_NODE).applied());
+    verify(indexRecovery).checkIndexReady(30000);
     InOrder order = inOrder(indexRecovery);
     order.verify(indexRecovery).setIndexOffline();
     order.verify(indexRecovery).getIndexFolderInZip();
@@ -286,7 +287,7 @@ public class JCRIndexingServicePurgeTest extends BaseStandaloneTest {
     starting().replaceIndexBehindThePurge(handler);
 
     assertEquals("own", list(index));
-    verify(handler.getContext().getIndexRecovery(), never()).checkIndexReady();
+    verify(handler.getContext().getIndexRecovery(), never()).checkIndexReady(anyLong());
     assertEquals(Long.valueOf(95), servers().get(THIS_NODE).applied());
   }
 
@@ -319,7 +320,7 @@ public class JCRIndexingServicePurgeTest extends BaseStandaloneTest {
     File index = index("ws");
     QueryHandler handler = copying(index);
     IndexRecovery indexRecovery = handler.getContext().getIndexRecovery();
-    when(indexRecovery.checkIndexReady()).thenReturn(false);
+    when(indexRecovery.checkIndexReady(anyLong())).thenReturn(false);
     ListAppender<ILoggingEvent> log = log();
     JCRIndexingServiceImpl service = starting();
 
@@ -394,6 +395,51 @@ public class JCRIndexingServicePurgeTest extends BaseStandaloneTest {
     starting().replaceIndexBehindThePurge(handler);
 
     assertEquals("own", list(index));
+  }
+
+  public void testACopyThatLacksWhatItsListNamesKeepsTheIndex() throws Exception {
+    purged(100);
+    server(THIS_NODE, daysAgo(40), daysAgo(40), true);
+    // A merge of the coordinator ended while it packed: the list names an index
+    // whose folder is absent or still empty; or the archive holds no list
+    Map<String, byte[]> copies = Map.of("absent", archive(List.of("copy", "merged"), List.of("copy"), List.of()),
+                                        "empty", archive(List.of("copy", "merged"), List.of("copy"), List.of("merged")),
+                                        "no-list", archive(null, List.of("copy"), List.of()));
+    for (Map.Entry<String, byte[]> copy : copies.entrySet()) {
+      File index = index(copy.getKey());
+      QueryHandler handler = copying(index);
+      when(handler.getContext().getIndexRecovery().getIndexFolderInZip()).thenReturn(new ByteArrayInputStream(copy.getValue()));
+      ListAppender<ILoggingEvent> log = log();
+
+      starting().replaceIndexBehindThePurge(handler);
+
+      assertEquals(copy.getKey(), "own", list(index));
+      assertFalse(copy.getKey(), new File(indexes, index.getName() + ".index-copy").exists());
+      assertTrue(copy.getKey(), errors(log).contains("lacks indexing operations"));
+    }
+  }
+
+  public void testTheErrorOffersACopyOnlyWhereTheConfigurationMakesOne() throws Exception {
+    purged(100);
+    server(THIS_NODE, daysAgo(40), daysAgo(40), true);
+    QueryHandler handler = copying(index("ws"));
+    when(handler.getContext().getIndexRecovery().checkIndexReady(anyLong())).thenReturn(false);
+    ListAppender<ILoggingEvent> log = log();
+
+    starting().replaceIndexBehindThePurge(handler);
+
+    assertTrue(errors(log), errors(log).contains("to copy that index"));
+
+    SearchIndex fromIndexing = mock(SearchIndex.class);
+    QueryHandlerContext context = handler(index("from-indexing")).getContext();
+    when(fromIndexing.getContext()).thenReturn(context);
+    when(fromIndexing.getIndexRecoveryMode()).thenReturn(SearchIndex.INDEX_RECOVERY_MODE_FROM_INDEXING);
+    log = log();
+
+    starting().replaceIndexBehindThePurge(fromIndexing);
+
+    assertTrue(errors(log), errors(log).contains("copies no other server's index"));
+    assertFalse(errors(log), errors(log).contains("to copy that index"));
   }
 
   public void testAFolderThatCannotBeMovedKeepsTheIndex() throws Exception {
@@ -1184,7 +1230,7 @@ public class JCRIndexingServicePurgeTest extends BaseStandaloneTest {
     File lacking = index("lacking");
     QueryHandler handler = copying(lacking);
     starting().replaceIndexBehindThePurge(handler);
-    verify(handler.getContext().getIndexRecovery(), never()).checkIndexReady();
+    verify(handler.getContext().getIndexRecovery(), never()).checkIndexReady(anyLong());
 
     // Nor by one the purge no longer waits for
     server(OTHER_NODE, daysAgo(40), daysAgo(40), true);
@@ -1400,7 +1446,7 @@ public class JCRIndexingServicePurgeTest extends BaseStandaloneTest {
     index.init();
     try {
       assertEquals(1, documents(index));
-      verify(indexRecovery, never()).checkIndexReady();
+      verify(indexRecovery, never()).checkIndexReady(anyLong());
       // What it lacks comes from the queue
       service.processIndexingQueue();
       assertEquals(0, documents(index));
@@ -1436,6 +1482,7 @@ public class JCRIndexingServicePurgeTest extends BaseStandaloneTest {
     assertTrue(warnings.get(0), warnings.get(0).contains(indexes.getName()));
     assertTrue(warnings.get(0), warnings.get(0).contains("holds 1 documents, the coordinator's 999"));
     assertTrue(warnings.get(0), warnings.get(0).contains("stop this server, remove this folder and start it"));
+    assertTrue(warnings.get(0), warnings.get(0).endsWith("to copy the coordinator's index"));
 
     documentCount = 1;
     assertEquals(List.of(), warningsAfterTwoPasses(service));
@@ -1550,12 +1597,27 @@ public class JCRIndexingServicePurgeTest extends BaseStandaloneTest {
    * @return what the recovery filter warns about, from the start of an index of
    *         one document to the end of two passes over the queue
    */
+  public void testTheCountWarningOffersNoCopyWhereNoneIsMade() throws Exception {
+    server(OTHER_NODE, daysAgo(1), daysAgo(1), false);
+    documentCount = 999;
+
+    List<String> warnings = warningsAfterTwoPasses(starting(), SearchIndex.INDEX_RECOVERY_MODE_FROM_INDEXING);
+
+    assertEquals(1, warnings.size());
+    assertTrue(warnings.get(0), warnings.get(0).endsWith("to index the repository again"));
+  }
+
   private List<String> warningsAfterTwoPasses(JCRIndexingServiceImpl service) throws Exception {
+    return warningsAfterTwoPasses(service, SearchIndex.INDEX_RECOVERY_MODE_FROM_COORDINATOR);
+  }
+
+  private List<String> warningsAfterTwoPasses(JCRIndexingServiceImpl service, String recoveryMode) throws Exception {
     ListAppender<ILoggingEvent> log = new ListAppender<>();
     log.start();
     Logger logger = (Logger) LoggerFactory.getLogger(KeptIndexRecoveryFilter.class);
     logger.addAppender(log);
     SearchIndex index = searchIndex(service, refusingRecovery());
+    index.setIndexRecoveryMode(recoveryMode);
     service.replaceIndexBehindThePurge(index);
     index.init();
     try {
@@ -1653,7 +1715,7 @@ public class JCRIndexingServicePurgeTest extends BaseStandaloneTest {
     when(context.isRecoveryFilterUsed()).thenReturn(true);
     IndexRecovery indexRecovery = mock(IndexRecovery.class);
     try {
-      when(indexRecovery.checkIndexReady()).thenReturn(true);
+      when(indexRecovery.checkIndexReady(anyLong())).thenReturn(true);
       byte[] copy = copyOfAnIndex();
       when(indexRecovery.getIndexFolderInZip()).thenAnswer(invocation -> new ByteArrayInputStream(copy));
     } catch (RepositoryException | IOException e) {
@@ -1680,7 +1742,7 @@ public class JCRIndexingServicePurgeTest extends BaseStandaloneTest {
    */
   private static IndexRecovery refusingRecovery() throws RepositoryException {
     IndexRecovery indexRecovery = mock(IndexRecovery.class);
-    when(indexRecovery.checkIndexReady()).thenReturn(false);
+    when(indexRecovery.checkIndexReady(anyLong())).thenReturn(false);
     return indexRecovery;
   }
 
@@ -1766,17 +1828,43 @@ public class JCRIndexingServicePurgeTest extends BaseStandaloneTest {
   }
 
   /**
-   * @return the archive of another server's index
+   * @return the archive of another server's index, which lists "copy"
    */
   private static byte[] copyOfAnIndex() throws IOException {
-    ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-    try (ZipOutputStream archive = new ZipOutputStream(bytes)) {
-      archive.putNextEntry(new ZipEntry("indexes"));
-      archive.write("copy".getBytes(StandardCharsets.UTF_8));
-      archive.putNextEntry(new ZipEntry("_0/segment"));
-      archive.write(new byte[5000]);
+    return archive(List.of("copy"), List.of("copy"), List.of());
+  }
+
+  /**
+   * @return the archive of an index folder whose list names {@code listed}, no
+   *         list when null, holding an index in each folder of {@code indexed}
+   *         and nothing in each of {@code empty}
+   */
+  private static byte[] archive(List<String> listed, List<String> indexed, List<String> empty) throws IOException {
+    File folder = Files.createTempDirectory("copy").toFile();
+    File zip = File.createTempFile("copy", ".zip");
+    try {
+      if (listed != null) {
+        try (Directory directory = FSDirectory.open(folder)) {
+          IndexInfos names = new IndexInfos();
+          names.setDirectory(directory);
+          listed.forEach(names::addName);
+          names.write();
+        }
+      }
+      for (String name : indexed) {
+        try (Directory directory = FSDirectory.open(new File(folder, name))) {
+          new IndexWriter(directory, new IndexWriterConfig(Version.LUCENE_36, new KeywordAnalyzer())).close();
+        }
+      }
+      for (String name : empty) {
+        Files.createDirectory(new File(folder, name).toPath());
+      }
+      DirectoryHelper.compressDirectory(folder, zip, "indexes");
+      return Files.readAllBytes(zip.toPath());
+    } finally {
+      Files.delete(zip.toPath());
+      DirectoryHelper.removeDirectory(folder);
     }
-    return bytes.toByteArray();
   }
 
   private static int secondEntry(byte[] archive) {
@@ -1792,7 +1880,17 @@ public class JCRIndexingServicePurgeTest extends BaseStandaloneTest {
    * @return what the index lists: "own" as made here, "copy" as copied
    */
   private static String list(File index) throws IOException {
-    return Files.readString(new File(index, "indexes").toPath());
+    String content = Files.readString(new File(index, "indexes").toPath(), StandardCharsets.ISO_8859_1);
+    // An index made here holds the word itself, a copy a real list of its names
+    if ("own".equals(content) || "copy".equals(content)) {
+      return content;
+    }
+    IndexInfos names = new IndexInfos();
+    try (Directory directory = FSDirectory.open(index)) {
+      names.setDirectory(directory);
+      names.read();
+    }
+    return String.join(",", names.getNames());
   }
 
   private static ListAppender<ILoggingEvent> log() {
