@@ -52,6 +52,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -841,7 +842,7 @@ public class TestISPNLockUpgradeClaim
       execute("CREATE TABLE " + lockTable + legacyTable);
       AtomicBoolean lost = new AtomicBoolean();
 
-      boolean upgraded = upgrade(losingTheConnectionOfTheFirstHeartbeat(lost)).run();
+      boolean upgraded = upgrade(losingTheConnection(dataSource, "UPDATE " + claimTable, false, lost)).run();
 
       assertTrue(upgraded);
       assertTrue(lost.get());
@@ -849,13 +850,108 @@ public class TestISPNLockUpgradeClaim
       assertFalse(tableExists(claimTable));
    }
 
-   /**
-    * The data source, on which the connection of the first write of the heartbeat is lost at that write: nothing but
-    * its close answers on it any more.
-    */
-   private DataSource losingTheConnectionOfTheFirstHeartbeat(AtomicBoolean lost)
+   @Test
+   public void testAHeartbeatWrittenWhoseAnswerIsLostIsNotTakenForAnotherNodes() throws Exception
    {
-      return proxy(DataSource.class, dataSource, (target, method, args) -> {
+      execute("CREATE TABLE " + lockTable + legacyTable);
+      AtomicBoolean lost = new AtomicBoolean();
+      // A node that took its own write for another node's claim would wait, and stop since it is asked to
+      ISPNLockUpgrade upgrade = new ISPNLockUpgrade(workspace,
+         losingTheConnection(dataSource, "UPDATE " + claimTable, true, lost), dataSource, table, this::release,
+         () -> true, STALE_AFTER, POLL_INTERVAL, ISPNLockUpgrade.BATCH_SIZE);
+
+      assertTrue(upgrade.run());
+
+      assertTrue(lost.get());
+      assertEquals(List.of(List.of("node1", "node2")), releases);
+      assertFalse(tableExists(claimTable));
+   }
+
+   @Test
+   public void testAHeartbeatAnotherNodeWroteAtTheSameTimeIsNotThisNodes() throws Exception
+   {
+      execute("CREATE TABLE " + claimTable + legacyTable);
+      claim(System.currentTimeMillis() - STALE_AFTER);
+      AtomicBoolean met = new AtomicBoolean();
+      AtomicLong written = new AtomicLong();
+      // The first write of this node fails once another node has written the same heartbeat in the reserved row
+      DataSource taken = onPreparedStatement(dataSource, "UPDATE " + claimTable, (update, method, args) -> {
+         if (method.getName().equals("setLong") && args[0].equals(2))
+         {
+            written.set((Long) args[1]);
+         }
+         if (method.getName().equals("executeUpdate") && met.compareAndSet(false, true))
+         {
+            heartbeat(written.get());
+            throw new SQLException("The heartbeat fails once");
+         }
+         return invoke(update, method, args);
+      });
+      ISPNLockUpgrade upgrade = new ISPNLockUpgrade(workspace, taken, dataSource, table, this::release, () -> true,
+         STALE_AFTER, POLL_INTERVAL, ISPNLockUpgrade.BATCH_SIZE);
+
+      RepositoryException failure = assertThrows(RepositoryException.class, upgrade::run);
+
+      assertTrue(failure.getMessage(), failure.getMessage().contains("stopped"));
+      assertEquals(List.of(), releases);
+   }
+
+   @Test
+   public void testAReadOfTheHeartbeatWhoseConnectionIsLostIsMadeOnAnotherOne() throws Exception
+   {
+      // Another node holds the claim: this one waits, then takes it over once its heartbeat gets stale
+      execute("CREATE TABLE " + claimTable + legacyTable);
+      claim(System.currentTimeMillis());
+      AtomicBoolean lost = new AtomicBoolean();
+      DataSource losing = losingTheConnection(oneAtATime(dataSource),
+         "SELECT " + table.timestampColumnName() + " FROM " + claimTable, false, lost);
+
+      assertTrue(upgrade(losing).run());
+
+      assertTrue(lost.get());
+      assertEquals(List.of(List.of("node1", "node2")), releases);
+   }
+
+   @Test
+   public void testAHeartbeatThatCannotBeReadStopsTheStart() throws Exception
+   {
+      execute("CREATE TABLE " + claimTable + legacyTable);
+      claim(System.currentTimeMillis());
+      SQLException refusal = new SQLException("The read of the heartbeat is refused");
+      DataSource refusing = onPreparedStatement(dataSource,
+         "SELECT " + table.timestampColumnName() + " FROM " + claimTable, (select, method, args) -> {
+            if (method.getName().equals("executeQuery"))
+            {
+               throw refusal;
+            }
+            return invoke(select, method, args);
+         });
+
+      assertStopsWith(refusal, upgrade(refusing, STALE_AFTER));
+      assertEquals(List.of(), releases);
+   }
+
+   @Test
+   public void testAReadOfTheOldTableWhoseConnectionIsLostIsMadeOnAnotherOne() throws Exception
+   {
+      execute("CREATE TABLE " + lockTable + legacyTable);
+      AtomicBoolean lost = new AtomicBoolean();
+      DataSource losing = losingTheConnection(oneAtATime(dataSource), "SELECT * FROM " + lockTable, false, lost);
+
+      assertTrue(upgrade(losing).run());
+
+      assertTrue(lost.get());
+      assertEquals(List.of(List.of("node1", "node2")), releases);
+   }
+
+   /**
+    * The data source, on which a connection is lost at the first execution of a statement that starts with the given
+    * text, once the database ran it when asked: nothing but its close answers on that connection any more.
+    */
+   private static DataSource losingTheConnection(DataSource source, String statement, boolean applied,
+                                                 AtomicBoolean lost)
+   {
+      return proxy(DataSource.class, source, (target, method, args) -> {
          Object result = invoke(target, method, args);
          if (!method.getName().equals("getConnection"))
          {
@@ -868,20 +964,31 @@ public class TestISPNLockUpgradeClaim
                throw new SQLException("The connection is lost");
             }
             Object connectionResult = invoke(connection, connectionMethod, connectionArgs);
-            if (!connectionMethod.getName().equals("prepareStatement")
-               || !((String) connectionArgs[0]).startsWith("UPDATE " + claimTable) || !lost.compareAndSet(false, true))
+            // A prepared statement names its text when it is prepared, a plain one when it runs
+            String prepared = connectionMethod.getName().equals("prepareStatement") ? (String) connectionArgs[0] : null;
+            if (prepared == null && !connectionMethod.getName().equals("createStatement"))
             {
                return connectionResult;
             }
-            Handler<PreparedStatement> write = (update, updateMethod, updateArgs) -> {
-               if (updateMethod.getName().equals("executeUpdate"))
+            Handler<Statement> execution = (run, runMethod, runArgs) -> {
+               String sql = runArgs == null ? prepared : String.valueOf(runArgs[0]);
+               if (!runMethod.getName().startsWith("execute") || !sql.startsWith(statement)
+                  || !lost.compareAndSet(false, true))
                {
-                  broken.set(true);
-                  throw new SQLException("The connection is lost");
+                  return invoke(run, runMethod, runArgs);
                }
-               return invoke(update, updateMethod, updateArgs);
+               if (applied)
+               {
+                  invoke(run, runMethod, runArgs);
+               }
+               broken.set(true);
+               throw new SQLException("The connection is lost");
             };
-            return proxy(PreparedStatement.class, (PreparedStatement) connectionResult, write);
+            if (prepared == null)
+            {
+               return proxy(Statement.class, (Statement) connectionResult, execution);
+            }
+            return proxy(PreparedStatement.class, (PreparedStatement) connectionResult, execution::invoke);
          });
       });
    }
@@ -1002,6 +1109,48 @@ public class TestISPNLockUpgradeClaim
          return invoke(target, method, args);
       });
       ISPNLockTableHandler handler = new ISPNLockTableHandler(workspace, one, table);
+
+      assertSame(refusal, assertThrows(SQLException.class, handler::tableExists));
+   }
+
+   @Test
+   public void testATableCheckWhoseLookUpFailsSaysSo() throws Exception
+   {
+      createNewStoreLocking("node2", new AtomicBoolean());
+      SQLException refusal = new SQLException("The lookup of the table is refused");
+      // Both ways of looking a table up fail, on a connection that stays open: its metadata and a query
+      DataSource failing = proxy(DataSource.class, dataSource, (target, method, args) -> {
+         Object result = invoke(target, method, args);
+         if (!method.getName().equals("getConnection"))
+         {
+            return result;
+         }
+         return proxy(Connection.class, (Connection) result, (connection, connectionMethod, connectionArgs) -> {
+            Object connectionResult = invoke(connection, connectionMethod, connectionArgs);
+            if (connectionMethod.getName().equals("createStatement"))
+            {
+               return proxy(Statement.class, (Statement) connectionResult, (sql, sqlMethod, sqlArgs) -> {
+                  if (sqlMethod.getName().startsWith("execute"))
+                  {
+                     throw refusal;
+                  }
+                  return invoke(sql, sqlMethod, sqlArgs);
+               });
+            }
+            if (!connectionMethod.getName().equals("getMetaData"))
+            {
+               return connectionResult;
+            }
+            return proxy(DatabaseMetaData.class, (DatabaseMetaData) connectionResult, (metaData, read, readArgs) -> {
+               if (read.getName().equals("getTables"))
+               {
+                  throw refusal;
+               }
+               return invoke(metaData, read, readArgs);
+            });
+         });
+      });
+      ISPNLockTableHandler handler = new ISPNLockTableHandler(workspace, failing, table);
 
       assertSame(refusal, assertThrows(SQLException.class, handler::tableExists));
    }
