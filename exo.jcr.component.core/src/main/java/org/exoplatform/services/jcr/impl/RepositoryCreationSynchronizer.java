@@ -54,9 +54,9 @@ public class RepositoryCreationSynchronizer
    private final RPCService rpcService;
 
    /**
-    * How long the question whether this node waits for the coordinator is asked, in ms. Going on without
-    * waiting while another server creates the repository is worse than waiting: the limit is long, only
-    * there for a coordinator that will never answer.
+    * How long one request asking a coordinator whether this node waits for it lasts, in ms, a change of
+    * coordinator starting it again. Going on without waiting while another server creates the repository
+    * is worse than waiting: the limit is long, only there for a coordinator that will never answer.
     */
    private static final long SHOULD_I_WAIT_TIMEOUT = 300000;
 

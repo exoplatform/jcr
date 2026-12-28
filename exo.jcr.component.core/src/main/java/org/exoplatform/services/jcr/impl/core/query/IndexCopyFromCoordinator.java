@@ -29,6 +29,7 @@ import java.util.zip.ZipFile;
 
 import javax.jcr.RepositoryException;
 
+import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FSDirectory;
 import org.exoplatform.services.jcr.impl.core.query.lucene.IndexInfos;
@@ -231,7 +232,7 @@ public class IndexCopyFromCoordinator
 
    /**
     * The coordinator packs an index that is in use: the archive may be whole and
-    * lack an index its list names.
+    * lack an index its list names, or hold its folder without the index.
     */
    private void checkWhole(File unfinished) throws IOException
    {
@@ -247,9 +248,14 @@ public class IndexCopyFromCoordinator
       }
       for (String name : names.getNames())
       {
-         if (!new File(unfinished, name).isDirectory())
+         // A merge of the coordinator removes the files of an index before its folder, and a
+         // folder without an index would be opened as a new, empty one
+         try (Directory index = FSDirectory.open(new File(unfinished, name)))
          {
-            throw new IOException("The copy lacks the index " + name + " that its list names");
+            if (!IndexReader.indexExists(index))
+            {
+               throw new IOException("The copy lacks the index " + name + " that its list names");
+            }
          }
       }
    }

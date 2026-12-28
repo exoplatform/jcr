@@ -46,7 +46,8 @@ public class DocNumberRecoveryFilter extends AbstractRecoveryFilter
    protected RPCService rpcService;
 
    /**
-    * How long the number of documents of the coordinator is waited for, in ms.
+    * How long one request to a coordinator for its number of documents waits, in ms. A change of
+    * coordinator starts the limit again.
     */
    private static final long QUESTION_TIMEOUT = 30000;
 

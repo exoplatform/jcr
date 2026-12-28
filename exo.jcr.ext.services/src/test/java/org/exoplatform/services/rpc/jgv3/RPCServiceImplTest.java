@@ -58,6 +58,12 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import javax.jcr.RepositoryException;
 
+import org.apache.lucene.analysis.KeywordAnalyzer;
+import org.apache.lucene.index.IndexWriter;
+import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.store.Directory;
+import org.apache.lucene.store.FSDirectory;
+import org.apache.lucene.util.Version;
 import org.jgroups.Address;
 import org.jgroups.BytesMessage;
 import org.jgroups.Message;
@@ -549,8 +555,8 @@ public class RPCServiceImplTest
 
          assertArrayEquals(Files.readAllBytes(new File(folder2, "indexes").toPath()),
                            Files.readAllBytes(new File(folder3, "indexes").toPath()));
-         assertArrayEquals(Files.readAllBytes(new File(folder2, "_0/segments").toPath()),
-                           Files.readAllBytes(new File(folder3, "_0/segments").toPath()));
+         assertArrayEquals(Files.readAllBytes(new File(folder2, "_0/data").toPath()),
+                           Files.readAllBytes(new File(folder3, "_0/data").toPath()));
       }
       finally
       {
@@ -589,7 +595,7 @@ public class RPCServiceImplTest
    }
 
    /**
-    * An index folder whose segments take more than one piece of a copy.
+    * An index folder whose files take more than one piece of a copy.
     */
    private static File indexFolder(String owner) throws IOException
    {
@@ -601,10 +607,14 @@ public class RPCServiceImplTest
          list.writeInt(1);
          list.writeUTF("_0");
       }
-      byte[] segments = new byte[3 * IndexRecoveryImpl.BUFFER_SIZE];
-      new Random(owner.hashCode()).nextBytes(segments);
-      new File(folder, "_0").mkdirs();
-      Files.write(new File(folder, "_0/segments").toPath(), segments);
+      byte[] data = new byte[3 * IndexRecoveryImpl.BUFFER_SIZE];
+      new Random(owner.hashCode()).nextBytes(data);
+      // a listed folder is taken only with an index in it
+      try (Directory index = FSDirectory.open(new File(folder, "_0")))
+      {
+         new IndexWriter(index, new IndexWriterConfig(Version.LUCENE_36, new KeywordAnalyzer())).close();
+      }
+      Files.write(new File(folder, "_0/data").toPath(), data);
       return folder;
    }
 

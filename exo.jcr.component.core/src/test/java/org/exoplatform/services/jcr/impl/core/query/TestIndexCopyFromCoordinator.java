@@ -33,12 +33,21 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
 import javax.jcr.RepositoryException;
 
+import org.apache.lucene.analysis.KeywordAnalyzer;
+import org.apache.lucene.index.IndexWriter;
+import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.store.Directory;
+import org.apache.lucene.store.IndexInput;
+import org.apache.lucene.store.RAMDirectory;
+import org.apache.lucene.util.Version;
 import org.exoplatform.services.jcr.impl.util.io.DirectoryHelper;
 import org.exoplatform.services.rpc.RPCService;
 
@@ -94,8 +103,8 @@ public class TestIndexCopyFromCoordinator extends TestCase
    public void testACopyCutBetweenTwoEntriesIsRefused() throws Exception
    {
       byte[] whole = zip("indexes", "_0", "_0/segments", "of the coordinator", "_0/more", "of it");
-      // Without its last entry and the central directory: it holds its list and the folder it names
-      byte[] cut = Arrays.copyOf(whole, entry(whole, 3));
+      // Without its last entry and the central directory: it holds its list and the index it names
+      byte[] cut = Arrays.copyOf(whole, lastEntry(whole));
       when(indexRecovery.getIndexFolderInZip()).thenReturn(new ByteArrayInputStream(cut),
          new ByteArrayInputStream(cut), new ByteArrayInputStream(cut));
 
@@ -285,6 +294,16 @@ public class TestIndexCopyFromCoordinator extends TestCase
       assertRefused(zip("_0/segments", "s", "indexes", "_0 _1"), "_1");
    }
 
+   /**
+    * A merge of the coordinator removes the files of an index before its folder.
+    */
+   public void testACopyWhoseListedIndexFolderIsEmptyIsRefused() throws Exception
+   {
+      assertRefused(zip("_0/segments", "s", "_1/", "", "indexes", "_0 _1"), "_1");
+
+      verify(indexRecovery, times(3)).getIndexFolderInZip();
+   }
+
    public void testACopyWithoutTheListOfIndexesIsRefused() throws Exception
    {
       assertRefused(zip("_0/segments", "s"), "no list");
@@ -415,7 +434,8 @@ public class TestIndexCopyFromCoordinator extends TestCase
    /**
     * A copy as the coordinator packs it: the names of its entries, each followed
     * by its content. The content of "indexes" is the names it lists; "cut" stands
-    * for a list of which only the start was written.
+    * for a list of which only the start was written. A "segments" entry makes its
+    * folder an index: the files of a real, empty one follow it.
     */
    private static byte[] zip(String... namesAndContents) throws IOException
    {
@@ -430,9 +450,41 @@ public class TestIndexCopyFromCoordinator extends TestCase
                : name.equals("cut") ? new byte[]{0, 0, 0, 1, 0, 0, 0, 2}
                   : namesAndContents[i + 1].getBytes(StandardCharsets.UTF_8));
             zip.closeEntry();
+            if (name.endsWith("/segments"))
+            {
+               String folder = name.substring(0, name.lastIndexOf('/') + 1);
+               for (Map.Entry<String, byte[]> file : emptyIndex().entrySet())
+               {
+                  zip.putNextEntry(new ZipEntry("/" + folder + file.getKey()));
+                  zip.write(file.getValue());
+                  zip.closeEntry();
+               }
+            }
          }
       }
       return bytes.toByteArray();
+   }
+
+   /**
+    * The files of an empty index, as Lucene writes them.
+    */
+   private static Map<String, byte[]> emptyIndex() throws IOException
+   {
+      Map<String, byte[]> files = new LinkedHashMap<>();
+      try (Directory directory = new RAMDirectory())
+      {
+         new IndexWriter(directory, new IndexWriterConfig(Version.LUCENE_36, new KeywordAnalyzer())).close();
+         for (String name : directory.listAll())
+         {
+            try (IndexInput in = directory.openInput(name))
+            {
+               byte[] content = new byte[(int) in.length()];
+               in.readBytes(content, 0, content.length);
+               files.put(name, content);
+            }
+         }
+      }
+      return files;
    }
 
    private static byte[] zip(List<String> names) throws IOException
@@ -447,17 +499,17 @@ public class TestIndexCopyFromCoordinator extends TestCase
    }
 
    /**
-    * Where the header of an entry starts, the first one being 1.
+    * Where the header of the last entry starts.
     */
-   private static int entry(byte[] zip, int number)
+   private static int lastEntry(byte[] zip)
    {
-      for (int i = 0, found = 0; i < zip.length - 3; i++)
+      for (int i = zip.length - 4; i >= 0; i--)
       {
-         if (zip[i] == 'P' && zip[i + 1] == 'K' && zip[i + 2] == 3 && zip[i + 3] == 4 && ++found == number)
+         if (zip[i] == 'P' && zip[i + 1] == 'K' && zip[i + 2] == 3 && zip[i + 3] == 4)
          {
             return i;
          }
       }
-      throw new IllegalStateException("No entry " + number);
+      throw new IllegalStateException("No entry");
    }
 }

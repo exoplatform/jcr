@@ -56,6 +56,12 @@ import javax.jcr.RepositoryException;
 
 import junit.framework.TestCase;
 
+import org.apache.lucene.analysis.KeywordAnalyzer;
+import org.apache.lucene.index.IndexWriter;
+import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.store.Directory;
+import org.apache.lucene.store.FSDirectory;
+import org.apache.lucene.util.Version;
 import org.exoplatform.services.jcr.impl.core.query.lucene.MultiIndex;
 import org.exoplatform.services.jcr.impl.core.query.lucene.SearchIndex;
 import org.exoplatform.services.jcr.impl.util.io.DirectoryHelper;
@@ -533,7 +539,10 @@ public class TestIndexRecoveryCopy extends TestCase
    public void testAnIndexAddedWhileTheCopyIsPackedIsNotNamedInIt() throws Throwable
    {
       writeList("_0");
-      Files.createDirectory(new File(indexDirectory, "_0").toPath());
+      try (Directory index = FSDirectory.open(new File(indexDirectory, "_0")))
+      {
+         new IndexWriter(index, new IndexWriterConfig(Version.LUCENE_36, new KeywordAnalyzer())).close();
+      }
       SearchManager searchManager = searchManager(mock(MultiIndex.class), IndexerIoMode.READ_WRITE);
       // the flush comes right after the folder is listed
       when(searchManager.getIndexDirectory()).thenReturn(new File(indexDirectory.getPath())

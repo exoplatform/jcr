@@ -68,12 +68,14 @@ public class IndexRecoveryImpl implements IndexRecovery, TopologyChangeListener
    public static final int BUFFER_SIZE = 1024 * 1024;
 
    /**
-    * How long a short question waits for the answer of the coordinator, in ms.
+    * How long one request to a coordinator waits for the answer of a short question, in ms. A change of
+    * coordinator starts the limit again.
     */
    static final long QUESTION_TIMEOUT = 30000;
 
    /**
-    * How long a piece of a copy waits for the coordinator, in ms.
+    * How long one request to a coordinator for a piece of a copy waits, in ms. A change of coordinator
+    * starts the limit again.
     */
    static final long PIECE_TIMEOUT = 60000;
 
@@ -484,7 +486,8 @@ public class IndexRecoveryImpl implements IndexRecovery, TopologyChangeListener
    }
 
    /**
-    * @param limit how long to wait for the answer in ms, null to wait as long as a synchronous call does
+    * @param limit how long one request to a coordinator waits for the answer in ms, a change of coordinator
+    *         starting it again; null to wait as long as a synchronous call does
     */
    private String askCoordinatorAddress(Long limit) throws RepositoryException
    {
@@ -640,7 +643,8 @@ public class IndexRecoveryImpl implements IndexRecovery, TopologyChangeListener
    }
 
    /**
-    * @param limit how long to wait for the answer in ms, null to wait as long as a synchronous call does
+    * @param limit how long one request to a coordinator waits for the answer in ms, a change of coordinator
+    *         starting it again; null to wait as long as a synchronous call does
     */
    private boolean askWhetherIndexReady(Long limit) throws RepositoryException
    {

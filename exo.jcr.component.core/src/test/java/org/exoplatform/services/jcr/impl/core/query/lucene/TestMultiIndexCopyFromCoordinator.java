@@ -279,18 +279,33 @@ public class TestMultiIndexCopyFromCoordinator extends TestCase
    }
 
    /**
-    * The copy of a coordinator whose index is "_1".
+    * The copy of a coordinator whose index is "_1", which is empty.
     */
    private static InputStream copy() throws IOException
    {
+      File index = Files.createTempDirectory("copied").toFile();
       ByteArrayOutputStream bytes = new ByteArrayOutputStream();
       try (ZipOutputStream zip = new ZipOutputStream(bytes))
       {
+         try (Directory directory = FSDirectory.open(index))
+         {
+            new IndexWriter(directory, new IndexWriterConfig(Version.LUCENE_36, new KeywordAnalyzer())).close();
+         }
          zip.putNextEntry(new ZipEntry("/_1/"));
          zip.closeEntry();
+         for (File file : index.listFiles())
+         {
+            zip.putNextEntry(new ZipEntry("/_1/" + file.getName()));
+            zip.write(Files.readAllBytes(file.toPath()));
+            zip.closeEntry();
+         }
          zip.putNextEntry(new ZipEntry("/indexes"));
          zip.write(list("_1"));
          zip.closeEntry();
+      }
+      finally
+      {
+         DirectoryHelper.removeDirectory(index);
       }
       return new ByteArrayInputStream(bytes.toByteArray());
    }
