@@ -83,7 +83,16 @@ import org.junit.rules.Timeout;
  */
 public class TestISPNLockUpgradeClaim
 {
-   private static final long STALE_AFTER = 300;
+   /**
+    * The delay of a node that runs beside another one, or reads another node's claim: longer than a loaded machine goes
+    * without a heartbeat. A claim to take over at once is written this long ago.
+    */
+   private static final long STALE_AFTER = TimeUnit.MINUTES.toMillis(1);
+
+   /**
+    * The delay of a node that runs alone, short enough for a test to wait it out.
+    */
+   private static final long SHORT_STALE_AFTER = 300;
 
    private static final long POLL_INTERVAL = 20;
 
@@ -405,7 +414,7 @@ public class TestISPNLockUpgradeClaim
       execute("CREATE TABLE " + lockTable + legacyTable);
 
       DataSource together = together("ALTER TABLE");
-      List<Boolean> upgraded = runTogether(upgrade(together), upgrade(together));
+      List<Boolean> upgraded = runTogether(upgrade(together, STALE_AFTER), upgrade(together, STALE_AFTER));
 
       assertEquals(1, upgraded.stream().filter(Boolean::booleanValue).count());
       assertEquals(List.of(List.of("node1", "node2")), releases);
@@ -418,16 +427,16 @@ public class TestISPNLockUpgradeClaim
       execute("CREATE TABLE " + lockTable + legacyTable);
       // The node that renames the table stalls before its reserved row until another node took the claim table over
       DataSource stalled = onStatement("INSERT INTO " + claimTable, this::awaitAnotherNodesClaim);
-      // A claim stays valid longer than a thread of a loaded machine can go without its heartbeat: no node takes the
-      // other's claim over, so that the node that added the reserved row is the one that upgrades
-      long staleAfter = 2000;
-      Future<Boolean> renaming = executor.submit(upgrade(stalled, staleAfter)::run);
+      // The stalled node never takes the other's claim over, so that the node that added the reserved row is the one
+      // that upgrades
+      Future<Boolean> renaming = executor.submit(upgrade(stalled, STALE_AFTER)::run);
       long start = System.currentTimeMillis();
       while (!tableExists(claimTable) && System.currentTimeMillis() - start < 10000)
       {
          Thread.sleep(5);
       }
-      Future<Boolean> other = executor.submit(upgrade(dataSource, staleAfter)::run);
+      // The other node waits for the reserved row no longer than the short delay before it adds it itself
+      Future<Boolean> other = executor.submit(upgrade(dataSource, SHORT_STALE_AFTER)::run);
 
       boolean otherUpgraded = other.get(1, TimeUnit.MINUTES);
       boolean renamingUpgraded = renaming.get(1, TimeUnit.MINUTES);
@@ -558,7 +567,7 @@ public class TestISPNLockUpgradeClaim
       claim(System.currentTimeMillis() - STALE_AFTER);
 
       DataSource together = together("UPDATE");
-      List<Boolean> upgraded = runTogether(upgrade(together), upgrade(together));
+      List<Boolean> upgraded = runTogether(upgrade(together, STALE_AFTER), upgrade(together, STALE_AFTER));
 
       assertEquals(1, upgraded.stream().filter(Boolean::booleanValue).count());
       assertEquals(List.of(List.of("node1", "node2")), releases);
@@ -573,7 +582,7 @@ public class TestISPNLockUpgradeClaim
       long start = System.currentTimeMillis();
       assertTrue(upgrade(dataSource).run());
 
-      assertTrue(System.currentTimeMillis() - start >= STALE_AFTER);
+      assertTrue(System.currentTimeMillis() - start >= SHORT_STALE_AFTER);
       assertEquals(List.of(List.of("node1", "node2")), releases);
       assertFalse(tableExists(claimTable));
    }
@@ -588,7 +597,7 @@ public class TestISPNLockUpgradeClaim
       AtomicInteger renames = new AtomicInteger();
       DataSource counted = onStatement("ALTER TABLE", renames::incrementAndGet);
       Future<Boolean> upgraded = executor.submit(() -> upgrade(counted).run());
-      Thread.sleep(3 * STALE_AFTER);
+      Thread.sleep(3 * SHORT_STALE_AFTER);
       assertFalse(upgraded.isDone());
       assertTrue(releases.isEmpty());
       assertEquals("No rename while the claim is held", 0, renames.get());
@@ -609,7 +618,7 @@ public class TestISPNLockUpgradeClaim
       ISPNLockUpgrade upgrade = new ISPNLockUpgrade(workspace, dataSource, dataSource, table, this::release, stopped::get,
                                                     STALE_AFTER, POLL_INTERVAL, ISPNLockUpgrade.BATCH_SIZE);
       Future<Boolean> upgraded = executor.submit(upgrade::run);
-      Thread.sleep(3 * STALE_AFTER);
+      Thread.sleep(3 * SHORT_STALE_AFTER);
       assertFalse(upgraded.isDone());
 
       stopped.set(true);
@@ -631,7 +640,7 @@ public class TestISPNLockUpgradeClaim
          // Another node takes the claim over meanwhile, then ends the upgrade
          heartbeat(System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(1));
          executor.submit(() -> {
-            Thread.sleep(3 * STALE_AFTER);
+            Thread.sleep(3 * SHORT_STALE_AFTER);
             execute("DROP TABLE " + claimTable);
             return null;
          });
@@ -877,7 +886,8 @@ public class TestISPNLockUpgradeClaim
 
    private ISPNLockUpgrade upgrade(DataSource lockDataSource, ISPNLockUpgrade.LockReleaser releaser)
    {
-      return new ISPNLockUpgrade(workspace, lockDataSource, dataSource, table, releaser, STALE_AFTER, POLL_INTERVAL);
+      return new ISPNLockUpgrade(workspace, lockDataSource, dataSource, table, releaser, SHORT_STALE_AFTER,
+                                 POLL_INTERVAL);
    }
 
    private ISPNLockUpgrade upgrade(DataSource lockDataSource, long staleAfter)
