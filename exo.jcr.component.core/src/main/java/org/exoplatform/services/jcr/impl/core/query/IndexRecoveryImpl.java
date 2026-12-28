@@ -70,6 +70,12 @@ public class IndexRecoveryImpl implements IndexRecovery, TopologyChangeListener
       "The indexes of this node aren't finished, it can't give a copy of them";
 
    /**
+    * Why a node whose index is switched off for a copy refuses another switch off.
+    */
+   private static final String SWITCHED_OFF_INDEX =
+      "The indexes of this node are already switched off for a copy, they can't be switched off for another one";
+
+   /**
     * The service for executing commands on all nodes of cluster.
     */
    protected final RPCService rpcService;
@@ -374,7 +380,8 @@ public class IndexRecoveryImpl implements IndexRecovery, TopologyChangeListener
    /**
     * Switches the index off for a copy, or on again after it. One switch at a
     * time: a switch off waits for a switch on in progress, instead of finding the
-    * index still offline and changing nothing
+    * index still offline. And one copy at a time: the end of a copy switches the
+    * index on, so a second copy is refused rather than left to go on under it
     */
    private synchronized void switchIndex(boolean on) throws IOException
    {
@@ -406,11 +413,11 @@ public class IndexRecoveryImpl implements IndexRecovery, TopologyChangeListener
             }
          }
       }
-      else if (isOnline)
+      else
       {
-         // Offline and switched off by no call: the index is being built. With the
-         // rsync strategy, nothing else would refuse the copy of its unfinished folder
-         throw new IllegalStateException(UNFINISHED_INDEX);
+         // Offline already: the index is being built, or a copy has switched it off and
+         // will switch it on. With the rsync strategy, nothing else would refuse the copy
+         throw new IllegalStateException(isOnline ? UNFINISHED_INDEX : SWITCHED_OFF_INDEX);
       }
    }
 
@@ -495,6 +502,12 @@ public class IndexRecoveryImpl implements IndexRecovery, TopologyChangeListener
     */
    public void setIndexOnline() throws RepositoryException
    {
+      if (!isResponsibleToSetIndexOnline)
+      {
+         // This node has switched no index off, or has already switched it back on: the
+         // coordinator's may be off for the copy of another node
+         return;
+      }
       try
       {
          rpcService.executeCommandOnCoordinator(changeIndexMode, true, true);

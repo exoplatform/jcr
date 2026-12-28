@@ -73,7 +73,11 @@ public class DocNumberRecoveryFilter extends AbstractRecoveryFilter
                   LOG.debug("The index has been suspended, it will wait until it is resumed");
                DocNumberRecoveryFilter.this.searchIndex.waitForResuming();
             }
-            return Integer.valueOf(DocNumberRecoveryFilter.this.searchIndex.getIndex().numDocs());
+            // Offline, the index is being built or copied, and empty it isn't built yet, the
+            // root node being always indexed: its number of documents isn't an answer
+            int docsNumber = DocNumberRecoveryFilter.this.searchIndex.getIndex().numDocs();
+            return DocNumberRecoveryFilter.this.searchIndex.isOnline() && docsNumber > 0 ? Integer.valueOf(docsNumber)
+               : null;
          }
       });
 
@@ -90,6 +94,11 @@ public class DocNumberRecoveryFilter extends AbstractRecoveryFilter
          if (!rpcService.isCoordinator())
          {
             Integer docsNumber = (Integer)rpcService.executeCommandOnCoordinator(getDocsNumCommand, true);
+            if (docsNumber == null)
+            {
+               LOG.warn("The coordinator gives no number of documents, the index of this node is kept");
+               return false;
+            }
             if (LOG.isDebugEnabled())
                LOG.debug("Remote result received: {} and local is: {}", docsNumber, searchIndex.getIndex().numDocs());
             return docsNumber.intValue() != searchIndex.getIndex().numDocs();

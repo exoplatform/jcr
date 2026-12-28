@@ -250,12 +250,44 @@ public class TestIndexRecoveryCopy extends TestCase
       AtomicBoolean online = new AtomicBoolean(true);
       Map<String, RemoteCommand> commands = commands(searchManager(mock(MultiIndex.class), online));
 
-      // Two nodes ask for a copy at the same time
-      commands.get("changeIndexMode").execute(new Serializable[]{false});
       commands.get("changeIndexMode").execute(new Serializable[]{false});
 
       assertFalse(online.get());
       assertAccepted(commands.get("prepareIndexesForCopy"));
+   }
+
+   public void testTheIndexStaysOffUntilTheCopyThatSwitchedItOffEnds() throws Throwable
+   {
+      AtomicBoolean online = new AtomicBoolean(true);
+      Map<String, RemoteCommand> commands = new HashMap<>();
+      recoveryRegistering(mock(RPCService.class), searchManager(mock(MultiIndex.class), online), commands);
+      IndexRecoveryImpl first = recoveryOfANodeAskingThe(commands);
+      IndexRecoveryImpl second = recoveryOfANodeAskingThe(commands);
+
+      first.setIndexOffline();
+      try
+      {
+         second.setIndexOffline();
+         fail("A second copy must be refused");
+      }
+      catch (RepositoryException e)
+      {
+         assertTrue(e.getCause().getCause().getMessage().contains("already switched off"));
+      }
+
+      // As the rsync strategy does after a refusal
+      second.setIndexOnline();
+      assertFalse(online.get());
+
+      first.setIndexOnline();
+      assertTrue(online.get());
+
+      // The end of a copy that arrives twice leaves the next copy alone
+      second.setIndexOffline();
+      first.setIndexOnline();
+      assertFalse(online.get());
+      second.setIndexOnline();
+      assertTrue(online.get());
    }
 
    public void testASwitchOffIsRefusedWhileTheIndexIsBeingBuilt() throws Throwable
@@ -502,6 +534,29 @@ public class TestIndexRecoveryCopy extends TestCase
          return null;
       }).when(searchManager).setOnline(anyBoolean(), eq(false), eq(false));
       return searchManager;
+   }
+
+   /**
+    * A node whose coordinator runs these commands.
+    */
+   private IndexRecoveryImpl recoveryOfANodeAskingThe(Map<String, RemoteCommand> coordinator) throws Exception
+   {
+      RPCService rpcService = mock(RPCService.class);
+      when(rpcService.registerCommand(any())).thenAnswer(invocation -> invocation.getArgument(0));
+      when(rpcService.executeCommandOnCoordinator(any(), anyBoolean(), any(Serializable[].class))).thenAnswer(invocation -> {
+         String command = ((RemoteCommand)invocation.getArgument(0)).getId().split("-")[1];
+         Object[] arguments = invocation.getRawArguments();
+         try
+         {
+            return coordinator.get(command).execute((Serializable[])arguments[2]);
+         }
+         catch (IllegalStateException e)
+         {
+            // As the RPC service tells the failure of a command
+            throw new RPCException("Cannot execute the command " + command, e);
+         }
+      });
+      return new IndexRecoveryImpl(rpcService, searchManager(mock(MultiIndex.class), IndexerIoMode.READ_WRITE));
    }
 
    private IndexRecoveryImpl recoveryFrom(RPCService rpcService) throws Exception
