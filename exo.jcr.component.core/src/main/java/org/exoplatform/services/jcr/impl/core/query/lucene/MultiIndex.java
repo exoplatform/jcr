@@ -1757,7 +1757,8 @@ public class MultiIndex implements IndexerIoModeListener, IndexUpdateMonitorList
     */
    public synchronized boolean fixState(File state) throws IOException
    {
-      // read while the index is held: a node that stops writing it has no redo log
+      // a node that doesn't write the index has no redo log. The mode changes under its own
+      // lock, not the index's one: a copy taken during such a change can fail, and is asked again
       if (modeHandler.getMode() != IndexerIoMode.READ_WRITE)
       {
          return false;
