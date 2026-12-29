@@ -23,6 +23,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.Serializable;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.exoplatform.services.jcr.impl.core.query.QueryHandlerContext;
 import org.exoplatform.services.rpc.RPCService;
@@ -54,6 +55,21 @@ public class TestDocNumberRecoveryFilter extends TestCase
 
       when(coordinator.isOnline()).thenReturn(true);
       assertTrue("Another count asks for another index", filter.accept());
+
+      AtomicBoolean online = new AtomicBoolean();
+      when(coordinator.isOnline()).thenAnswer(invocation -> online.get());
+      when(coordinatorIndex.numDocs()).thenAnswer(invocation -> {
+         online.set(true);
+         return 3;
+      });
+      assertFalse("An index switched on during the count", filter.accept());
+
+      when(coordinatorIndex.numDocs()).thenAnswer(invocation -> {
+         online.set(false);
+         return 3;
+      });
+      assertFalse("An index switched off during the count", filter.accept());
+      online.set(true);
 
       when(coordinatorIndex.numDocs()).thenReturn(0);
       assertFalse("An index not built yet", filter.accept());
