@@ -20,6 +20,8 @@ import java.util.Calendar;
 import java.util.HashSet;
 import java.util.Set;
 
+import org.hibernate.annotations.BatchSize;
+
 import org.exoplatform.services.jcr.ext.index.persistent.JCRIndexingOperationType;
 
 import io.meeds.common.persistence.PortableSequence;
@@ -39,7 +41,8 @@ import jakarta.persistence.Table;
 @NamedQuery(
   name = "JCRIndexingQueue.findAllOperationNotExecutedByClusterNode",
   query = "SELECT idx FROM JCRIndexingQueue idx"
-      + " WHERE :clusterNodeName NOT MEMBER OF idx.nodes"
+      + " WHERE idx.id > :afterId"
+      + " AND :clusterNodeName NOT MEMBER OF idx.nodes"
       + " ORDER BY idx.modificationDate ASC"
 )
 @NamedQuery(
@@ -70,7 +73,18 @@ import jakarta.persistence.Table;
 @NamedQuery(
   name = "JCRIndexingQueue.findLowestOperationIdNotExecutedByClusterNode",
   query = "SELECT MIN(idx.id) FROM JCRIndexingQueue idx"
-      + " WHERE :clusterNodeName NOT MEMBER OF idx.nodes"
+      + " WHERE idx.id > :afterId"
+      + " AND :clusterNodeName NOT MEMBER OF idx.nodes"
+)
+@NamedQuery(
+  name = "JCRIndexingQueue.findGreatestId",
+  query = "SELECT MAX(idx.id) FROM JCRIndexingQueue idx"
+)
+@NamedQuery(
+  name = "JCRIndexingQueue.findGreatestIdQueuedBefore",
+  query = "SELECT idx.id FROM JCRIndexingQueue idx"
+      + " WHERE idx.modificationDate < :before"
+      + " ORDER BY idx.id DESC"
 )
 @NamedQuery(
   name = "JCRIndexingQueue.deleteAllIndexingOperationsSince",
@@ -101,6 +115,8 @@ public class JCRIndexQueueEntity {
   @Column(name = "IS_PARENT_CHANGE", nullable = false)
   private boolean                  parentChange;
 
+  // The marks of a batch of operations are read together
+  @BatchSize(size = 100)
   @ElementCollection(targetClass = String.class, fetch = FetchType.EAGER)
   @CollectionTable(name = "JCR_INDEXING_QUEUE_NODES", joinColumns = @JoinColumn(name = "INDEXING_QUEUE_ID"))
   @Column(name = "NODE_NAME", nullable = false)

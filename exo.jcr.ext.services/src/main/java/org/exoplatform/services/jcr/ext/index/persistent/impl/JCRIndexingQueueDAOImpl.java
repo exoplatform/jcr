@@ -28,12 +28,18 @@ public class JCRIndexingQueueDAOImpl extends GenericDAOJPAImpl<JCRIndexQueueEnti
 
   private static final String CLUSTER_NODE_NAME = "clusterNodeName";
 
+  private static final String AFTER_ID          = "afterId";
+
   @Override
   @ExoTransactional
-  public List<JCRIndexQueueEntity> findAllOperationNotExecutedByClusterNode(int offset, int limit, String clusterNodeName) {
+  public List<JCRIndexQueueEntity> findAllOperationNotExecutedByClusterNode(int offset,
+                                                                            int limit,
+                                                                            String clusterNodeName,
+                                                                            long afterId) {
     return getEntityManager().createNamedQuery("JCRIndexingQueue.findAllOperationNotExecutedByClusterNode",
                                                JCRIndexQueueEntity.class)
                              .setParameter(CLUSTER_NODE_NAME, clusterNodeName)
+                             .setParameter(AFTER_ID, afterId)
                              .setFirstResult(offset)
                              .setMaxResults(limit)
                              .getResultList();
@@ -69,10 +75,28 @@ public class JCRIndexingQueueDAOImpl extends GenericDAOJPAImpl<JCRIndexQueueEnti
 
   @Override
   @ExoTransactional
-  public Long findLowestOperationIdNotExecutedByClusterNode(String clusterNodeName) {
+  public Long findLowestOperationIdNotExecutedByClusterNode(String clusterNodeName, long afterId) {
     return getEntityManager().createNamedQuery("JCRIndexingQueue.findLowestOperationIdNotExecutedByClusterNode", Long.class)
                              .setParameter(CLUSTER_NODE_NAME, clusterNodeName)
+                             .setParameter(AFTER_ID, afterId)
                              .getSingleResult();
+  }
+
+  @Override
+  @ExoTransactional
+  public Long findGreatestId() {
+    return getEntityManager().createNamedQuery("JCRIndexingQueue.findGreatestId", Long.class).getSingleResult();
+  }
+
+  @Override
+  @ExoTransactional
+  public Long findGreatestIdQueuedBefore(Calendar before) {
+    return getEntityManager().createNamedQuery("JCRIndexingQueue.findGreatestIdQueuedBefore", Long.class)
+                             .setParameter("before", before)
+                             .setMaxResults(1)
+                             .getResultStream()
+                             .findFirst()
+                             .orElse(null);
   }
 
   @Override
