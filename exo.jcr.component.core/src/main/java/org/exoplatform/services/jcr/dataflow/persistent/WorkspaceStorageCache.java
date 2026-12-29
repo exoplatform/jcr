@@ -22,6 +22,7 @@ import org.exoplatform.management.annotations.Managed;
 import org.exoplatform.management.annotations.ManagedDescription;
 import org.exoplatform.management.jmx.annotations.NameTemplate;
 import org.exoplatform.management.jmx.annotations.Property;
+import org.exoplatform.services.jcr.dataflow.ItemStateChangesLog;
 import org.exoplatform.services.jcr.datamodel.ItemData;
 import org.exoplatform.services.jcr.datamodel.ItemType;
 import org.exoplatform.services.jcr.datamodel.NodeData;
@@ -160,7 +161,9 @@ public interface WorkspaceStorageCache extends MandatoryItemsPersistenceListener
    void addReferencedProperties(String identifier, List<PropertyData> refProperties);
 
    /**
-    * Adds (or updates if found) ItemData.
+    * Adds (or updates if found) ItemData.<br>
+    * A caller that read the storage calls {@link #startStorageAccess()} before its first
+    * read, the read of the parent included, and {@link StorageAccess#end()} after its last put.
     * 
     * @param item the item data
     */
@@ -177,7 +180,9 @@ public interface WorkspaceStorageCache extends MandatoryItemsPersistenceListener
    void addChildNodesCount(NodeData parent, int count);
 
    /**
-    * Adds page of child nodes.
+    * Adds page of child nodes.<br>
+    * A caller that read the storage calls {@link #startStorageAccess()} before its first
+    * read, the read of the parent included, and {@link StorageAccess#end()} after its last put.
     * 
     * @param parent
     *          the parent node data
@@ -190,7 +195,9 @@ public interface WorkspaceStorageCache extends MandatoryItemsPersistenceListener
 
    /**
     * Adds (update should not be the case!) list of child nodes. The list can be empty. If list is
-    * null the operation is ignored.
+    * null the operation is ignored.<br>
+    * A caller that read the storage calls {@link #startStorageAccess()} before its first
+    * read, the read of the parent included, and {@link StorageAccess#end()} after its last put.
     * 
     * @param parent the parent node data
     * @param childNodes the list of child nodes
@@ -199,7 +206,9 @@ public interface WorkspaceStorageCache extends MandatoryItemsPersistenceListener
 
    /**
     * Adds (update should not be the case!) list of child nodes. The list can be empty. If list is
-    * null the operation is ignored.
+    * null the operation is ignored.<br>
+    * A caller that read the storage calls {@link #startStorageAccess()} before its first
+    * read, the read of the parent included, and {@link StorageAccess#end()} after its last put.
     * 
     * @param parent the parent node data
     * @param pattern the filter to use
@@ -310,4 +319,40 @@ public interface WorkspaceStorageCache extends MandatoryItemsPersistenceListener
     * implementation
     */
    void removeListener(WorkspaceStorageCacheListener listener) throws UnsupportedOperationException;
+
+   /**
+    * Tells the cache that a read of the storage, whose result may be put in the cache, or a save starts.
+    * 
+    * @return the object to tell the rest of this read or save to
+    */
+   default StorageAccess startStorageAccess()
+   {
+      return StorageAccess.IGNORED;
+   }
+
+   /**
+    * A read of the storage or a save in progress.
+    */
+   interface StorageAccess
+   {
+      StorageAccess IGNORED = new StorageAccess()
+      {
+      };
+
+      /**
+       * Called for a save, once its changes are committed.
+       * 
+       * @param itemStates the changes {@link WorkspaceStorageCache#onSaveItems(ItemStateChangesLog)} was called with
+       */
+      default void committed(ItemStateChangesLog itemStates)
+      {
+      }
+
+      /**
+       * Called when the read or the save has ended and puts nothing in the cache any more. It may be called again.
+       */
+      default void end()
+      {
+      }
+   }
 }

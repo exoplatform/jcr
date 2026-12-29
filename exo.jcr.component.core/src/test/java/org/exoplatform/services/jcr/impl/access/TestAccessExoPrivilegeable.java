@@ -39,6 +39,7 @@ import org.exoplatform.services.jcr.impl.core.itemfilters.PatternQPathEntry;
 import org.exoplatform.services.jcr.impl.core.itemfilters.PatternQPathEntryFilter;
 import org.exoplatform.services.jcr.impl.core.itemfilters.QPathEntryFilter;
 import org.exoplatform.services.jcr.impl.dataflow.persistent.CacheableWorkspaceDataManager;
+import org.exoplatform.services.jcr.impl.dataflow.persistent.infinispan.TesterISPNCacheWorkspaceStorageCache;
 import org.exoplatform.services.jcr.impl.storage.SystemDataContainerHolder;
 import org.exoplatform.services.jcr.storage.WorkspaceDataContainer;
 import org.exoplatform.services.jcr.storage.WorkspaceStorageConnection;
@@ -729,9 +730,10 @@ public class TestAccessExoPrivilegeable extends BaseStandaloneTest
 
          node.removeMixin("exo:privilegeable");
          session.save();
+         TesterISPNCacheWorkspaceStorageCache.removeChangedNodes(workspaceCache());
 
-         assertNotNull("The node is still cached", workspaceCache().get(nodeId));
-         assertNotNull("Its child is still cached", workspaceCache().get(childId));
+         assertNull("The node is no longer cached", workspaceCache().get(nodeId));
+         assertNull("Its child is no longer cached", workspaceCache().get(childId));
          for (NodeIterator childs = held.getNodes(); childs.hasNext();)
          {
             childs.nextNode();
@@ -840,6 +842,7 @@ public class TestAccessExoPrivilegeable extends BaseStandaloneTest
 
       ((NodeImpl)session.getItem(parentPath + "/node")).removeMixin("exo:privilegeable");
       addReaderInAnotherSession(parentPath, "bob");
+      cacheAgain(paths);
       removeFromCache(parent.getInternalIdentifier());
       session.save();
 
@@ -1000,6 +1003,7 @@ public class TestAccessExoPrivilegeable extends BaseStandaloneTest
       ((NodeImpl)session.getItem(paths[1])).removeMixin("exo:privilegeable");
       ((NodeImpl)session.getItem(paths[0])).removeMixin("exo:privilegeable");
       addReaderInAnotherSession(parentPath, "bob");
+      cacheAgain(paths);
       removeFromCache(parent.getInternalIdentifier());
       session.save();
 
@@ -1128,6 +1132,7 @@ public class TestAccessExoPrivilegeable extends BaseStandaloneTest
          String path = held.getPath();
          held.getSession().move(path, path + "Moved");
          addReaderInAnotherSession(path, "mary");
+         cacheAgain(path);
          held.getSession().save();
       });
    }
@@ -1179,6 +1184,206 @@ public class TestAccessExoPrivilegeable extends BaseStandaloneTest
       assertEquals("Reads without the parent", Arrays.asList("getItemData by identifier", "getChildNodesData"), reads);
    }
 
+   /**
+    * The cache does not hold a node whose permission entries change, and holds the ones below it.
+    */
+   public void testNodesBelowAChangedNodeUnknownToTheCache() throws Exception
+   {
+      assertACLsBelowAChangedNode("testNodesBelowAChangedNodeUnknownToTheCache", true, false);
+   }
+
+   /**
+    * The cache does not hold a node between the one whose permission entries change and a node it holds.
+    */
+   public void testNodesBelowANodeUnknownToTheCache() throws Exception
+   {
+      assertACLsBelowAChangedNode("testNodesBelowANodeUnknownToTheCache", false, true);
+   }
+
+   /**
+    * The cache holds none of both.
+    */
+   public void testNodesBelowTwoNodesUnknownToTheCache() throws Exception
+   {
+      assertACLsBelowAChangedNode("testNodesBelowTwoNodesUnknownToTheCache", true, true);
+   }
+
+   private void assertACLsBelowAChangedNode(String name, boolean changedUnknown, boolean nodeUnknown) throws Exception
+   {
+      String[] paths = createPlainNodeWithChild(name);
+      NodeImpl node = (NodeImpl)session.getItem(paths[0]);
+      NodeImpl changed = node.getParent();
+      String childId = ((NodeImpl)session.getItem(paths[1])).getInternalIdentifier();
+      changed.setPermission("bob", new String[]{PermissionType.READ});
+      if (changedUnknown)
+      {
+         removeFromCache(changed.getInternalIdentifier());
+      }
+      if (nodeUnknown)
+      {
+         removeFromCache(node.getInternalIdentifier());
+      }
+      assertNotNull("The child is cached", workspaceCache().get(childId));
+      session.save();
+
+      assertCachedACLsAsStored(paths);
+   }
+
+   /**
+    * The permission entries of a node changed in a user transaction.
+    */
+   public void testNodesBelowANodeChangedInATransaction() throws Exception
+   {
+      String[] paths = createPlainNodeWithChild("testNodesBelowANodeChangedInATransaction");
+      String parentPath = ((NodeImpl)session.getItem(paths[0])).getParent().getPath();
+      inOneTransaction(() -> addReaderInAnotherSession(parentPath, "bob"));
+
+      assertCachedACLsAsStored(paths);
+      cacheAgain(paths);
+      assertNotNull("The node is cached again", workspaceCache().get(((NodeImpl)session.getItem(paths[0]))
+         .getInternalIdentifier()));
+   }
+
+   /**
+    * A node moved below another parent just after a change of the permission entries of its former parent.
+    */
+   public void testNodeMovedAfterAChangeOfItsParent() throws Exception
+   {
+      String[] paths = createPlainNodeWithChild("testNodeMovedAfterAChangeOfItsParent");
+      String target = createPlainNodeWithChild("testNodeMovedAfterAChangeOfItsParentTarget")[0];
+      addReaderInAnotherSession(((NodeImpl)session.getItem(paths[0])).getParent().getPath(), "bob");
+      session.move(paths[0], target + "/moved");
+      session.save();
+
+      assertCachedACLsAsStored(target + "/moved", target + "/moved/child");
+   }
+
+   /**
+    * A node moved the same way, with a child the move does not list.
+    */
+   public void testChildOfANodeMovedAfterAChangeOfItsParent() throws Exception
+   {
+      String[] paths = createPlainNodeWithChild("testChildOfANodeMovedAfterAChangeOfItsParent");
+      String target = createPlainNodeWithChild("testChildOfANodeMovedAfterAChangeOfItsParentTarget")[0];
+      String childId = ((NodeImpl)session.getItem(paths[1])).getInternalIdentifier();
+      addReaderInAnotherSession(((NodeImpl)session.getItem(target)).getParent().getPath(), "john");
+      cacheAgain(target, paths[0], paths[1]);
+      assertNotNull("The child is cached", workspaceCache().get(childId));
+
+      addReaderInAnotherSession(((NodeImpl)session.getItem(paths[0])).getParent().getPath(), "bob");
+      ((ExtendedSession)session).move(paths[0], target + "/moved", false);
+      session.save();
+
+      Session reader = repository.login(credentials, "ws");
+      try
+      {
+         NodeImpl child = (NodeImpl)((SessionImpl)reader).getNodeByIdentifier(childId);
+         assertEquals("Path of the child", target + "/moved/child", child.getPath());
+         assertEquals("ACL of the child", readACLs(target), Arrays.asList(target + " owner " + child.getACL().getOwner()
+            + " " + entries(child.getACL())));
+      }
+      finally
+      {
+         reader.logout();
+      }
+      assertCachedACLsAsStored(target + "/moved", target + "/moved/child");
+   }
+
+   /**
+    * A node whose permission entries change, or a node above it, moved in the same save with a move that does not list
+    * the nodes below, before or after the change.
+    */
+   public void testNodeChangedAndMovedInOneSave() throws Exception
+   {
+      for (boolean above : new boolean[]{false, true})
+      {
+         for (boolean moveFirst : new boolean[]{false, true})
+         {
+            for (boolean readAgain : new boolean[]{false, true})
+            {
+               String name = "testNodeChangedAndMovedInOneSave" + above + moveFirst + readAgain;
+               NodeImpl top = (NodeImpl)accessTestRoot.addNode(name);
+               session.save();
+               NodeImpl changed = (NodeImpl)top.addNode("changed");
+               changed.addMixin("exo:privilegeable");
+               changed.addNode("node").addNode("child");
+               session.save();
+               if (readAgain)
+               {
+                  cleanWorkspaceCache();
+                  readACLs(changed.getPath() + "/node", changed.getPath() + "/node/child");
+               }
+               String childId = ((NodeImpl)changed.getNode("node/child")).getInternalIdentifier();
+               assertNotNull("The child is cached", workspaceCache().get(childId));
+
+               String source = above ? top.getPath() : changed.getPath();
+               String target = accessTestRoot.getPath() + "/" + name + "Moved";
+               String targetOfChanged = above ? target + "/changed" : target;
+               if (moveFirst)
+               {
+                  ((ExtendedSession)session).move(source, target, false);
+                  ((NodeImpl)session.getItem(targetOfChanged)).setPermission("bob", new String[]{PermissionType.READ});
+               }
+               else
+               {
+                  changed.setPermission("bob", new String[]{PermissionType.READ});
+                  ((ExtendedSession)session).move(source, target, false);
+               }
+               session.save();
+               assertCachedACLAsStored(name, new String[]{childId}, new String[]{targetOfChanged + "/node/child"}, "bob");
+            }
+         }
+      }
+   }
+
+   /**
+    * The second of two same-name siblings changes in the save that removes the first one, and takes its index.
+    */
+   public void testSiblingChangedAndReindexedInOneSave() throws Exception
+   {
+      NodeImpl parent = (NodeImpl)accessTestRoot.addNode("testSiblingChangedAndReindexedInOneSave");
+      parent.addNode("item");
+      NodeImpl second = (NodeImpl)parent.addNode("item");
+      second.addMixin("exo:privilegeable");
+      second.addNode("child");
+      session.save();
+      String childId = ((NodeImpl)second.getNode("child")).getInternalIdentifier();
+      cleanWorkspaceCache();
+      readACLs(parent.getPath() + "/item[2]/child");
+      assertNotNull("The child is cached", workspaceCache().get(childId));
+
+      second.setPermission("bob", new String[]{PermissionType.READ});
+      parent.getNode("item").remove();
+      session.save();
+      assertCachedACLAsStored("After the removal", new String[]{childId}, new String[]{parent.getPath() + "/item/child"},
+         "bob");
+   }
+
+   /**
+    * Checks that the cache gives nodes, all read by their identifier before any other read, at their path and with the
+    * permission entries of the storage, which hold the given identity.
+    */
+   private void assertCachedACLAsStored(String message, String[] ids, String[] paths, String identity) throws Exception
+   {
+      Session reader = repository.login(credentials, "ws");
+      try
+      {
+         for (int i = 0; i < ids.length; i++)
+         {
+            NodeImpl node = (NodeImpl)((SessionImpl)reader).getNodeByIdentifier(ids[i]);
+            assertEquals(message + ", path", paths[i], node.getPath());
+            Set<String> entries = entries(node.getACL());
+            assertTrue(message + ", entries of " + paths[i] + " " + entries, entries.stream().anyMatch(entry -> entry
+               .startsWith(identity + " ")));
+         }
+      }
+      finally
+      {
+         reader.logout();
+      }
+      assertCachedACLsAsStored(paths);
+   }
+
    private interface UseOfANode
    {
       void run(NodeImpl held) throws Exception;
@@ -1198,6 +1403,7 @@ public class TestAccessExoPrivilegeable extends BaseStandaloneTest
       {
          NodeImpl held = (NodeImpl)other.getItem(paths.get(0));
          addReaderInAnotherSession(held.getParent().getPath(), "bob");
+         cacheAgain(paths.toArray(new String[0]));
          use.run(held);
       }
       finally
@@ -1233,6 +1439,7 @@ public class TestAccessExoPrivilegeable extends BaseStandaloneTest
       {
          NodeImpl held = (NodeImpl)other.getItem(own.getPath());
          addReaderInAnotherSession(own.getPath(), "bob");
+         cacheAgain(own.getPath(), path, path + "/child");
          save.run(held);
          savedPath = held.getPath();
       }
@@ -1334,6 +1541,19 @@ public class TestAccessExoPrivilegeable extends BaseStandaloneTest
       assertNotNull("The item is cached", data);
       wsCache.remove(id, data);
       assertNull("The item is no more cached", wsCache.get(id));
+   }
+
+   /**
+    * Removes from the cache what the changes of permissions concern, without waiting for the pass in the background, then
+    * has the cache hold the given nodes, as read from the storage.
+    */
+   private void cacheAgain(String... paths) throws Exception
+   {
+      TesterISPNCacheWorkspaceStorageCache.removeChangedNodes(workspaceCache());
+      for (String path : paths)
+      {
+         readACLs(path);
+      }
    }
 
    private String[] treePaths(String parentPath)

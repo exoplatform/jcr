@@ -20,6 +20,8 @@ package org.exoplatform.services.jcr.dataflow.persistent;
 
 import org.exoplatform.services.jcr.datamodel.ItemData;
 
+import java.util.Collection;
+
 /**
  * This class allows other class to be notified when a given cache event occurs
  * 
@@ -40,4 +42,15 @@ public interface WorkspaceStorageCacheListener
     * @param data the item corresponding to the updated cache entry
     */
    void onCacheEntryUpdated(ItemData data);
+
+   /**
+    * Called when a save, of this server or of another one, added, changed or removed the owner or the permission entries
+    * nodes have of their own, whether the cache holds these nodes or not
+    * 
+    * @param ownerIds the identifiers of the nodes whose own owner is added, changed or removed
+    * @param permissionsIds the identifiers of the nodes whose own permission entries are added, changed or removed
+    */
+   default void onOwnACLsSaved(Collection<String> ownerIds, Collection<String> permissionsIds)
+   {
+   }
 }

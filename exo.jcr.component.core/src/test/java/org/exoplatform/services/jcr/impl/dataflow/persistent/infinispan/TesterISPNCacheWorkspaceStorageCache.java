@@ -18,6 +18,8 @@
  */
 package org.exoplatform.services.jcr.impl.dataflow.persistent.infinispan;
 
+import org.exoplatform.services.jcr.dataflow.persistent.WorkspaceStorageCache;
+
 /**
  * 
  * @author <a href="mailto:azavizionov@exoplatform.com">Alexey Zavizionov</a>
@@ -30,6 +32,23 @@ public class TesterISPNCacheWorkspaceStorageCache
    public static void stop(ISPNCacheWorkspaceStorageCache cache)
    {
       cache.cache.stop();
+   }
+
+   /**
+    * Removes from the memory of this cache the nodes that a change of permissions concerns, without waiting for the
+    * pass in the background.
+    */
+   public static void removeChangedNodes(WorkspaceStorageCache cache)
+   {
+      ((ISPNCacheWorkspaceStorageCache)cache).changedFolders.clean(0);
+   }
+
+   /**
+    * Whether the memory of this cache has an item, served or not.
+    */
+   public static boolean hasInMemory(WorkspaceStorageCache cache, String id)
+   {
+      return ((ISPNCacheWorkspaceStorageCache)cache).cache.get(new CacheId(null, id)) != null;
    }
 
 }

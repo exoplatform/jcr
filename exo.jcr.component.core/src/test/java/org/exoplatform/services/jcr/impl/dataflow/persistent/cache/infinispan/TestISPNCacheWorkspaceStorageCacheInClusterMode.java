@@ -18,6 +18,7 @@
  */
 package org.exoplatform.services.jcr.impl.dataflow.persistent.cache.infinispan;
 
+import org.exoplatform.container.ExoContainerContext;
 import org.exoplatform.commons.utils.QName;
 import org.exoplatform.container.configuration.ConfigurationManagerImpl;
 import org.exoplatform.services.jcr.access.AccessControlEntry;
@@ -27,39 +28,63 @@ import org.exoplatform.services.jcr.config.CacheEntry;
 import org.exoplatform.services.jcr.config.SimpleParameterEntry;
 import org.exoplatform.services.jcr.config.WorkspaceEntry;
 import org.exoplatform.services.jcr.dataflow.ItemState;
+import org.exoplatform.services.jcr.dataflow.ItemStateChangesLog;
 import org.exoplatform.services.jcr.dataflow.PlainChangesLog;
 import org.exoplatform.services.jcr.dataflow.PlainChangesLogImpl;
 import org.exoplatform.services.jcr.dataflow.TransactionChangesLog;
+import org.exoplatform.services.jcr.dataflow.persistent.MandatoryItemsPersistenceListener;
 import org.exoplatform.services.jcr.dataflow.persistent.PersistedNodeData;
 import org.exoplatform.services.jcr.dataflow.persistent.PersistedPropertyData;
 import org.exoplatform.services.jcr.dataflow.persistent.WorkspaceStorageCache;
+import org.exoplatform.services.jcr.dataflow.persistent.WorkspaceStorageCacheListener;
 import org.exoplatform.services.jcr.datamodel.InternalQName;
 import org.exoplatform.services.jcr.datamodel.ItemData;
+import org.exoplatform.services.jcr.datamodel.ItemType;
 import org.exoplatform.services.jcr.datamodel.NodeData;
+import org.exoplatform.services.jcr.datamodel.PropertyData;
 import org.exoplatform.services.jcr.datamodel.QPath;
 import org.exoplatform.services.jcr.datamodel.QPathEntry;
 import org.exoplatform.services.jcr.datamodel.ValueData;
 import org.exoplatform.services.jcr.impl.Constants;
+import org.exoplatform.services.jcr.impl.core.itemfilters.PatternQPathEntry;
+import org.exoplatform.services.jcr.impl.core.itemfilters.PatternQPathEntryFilter;
+import org.exoplatform.services.jcr.impl.core.itemfilters.QPathEntryFilter;
 import org.exoplatform.services.jcr.impl.dataflow.persistent.ACLHolder;
 import org.exoplatform.services.jcr.impl.dataflow.persistent.CacheableWorkspaceDataManager;
+import org.exoplatform.services.jcr.impl.dataflow.persistent.ChangedSizeHandler;
 import org.exoplatform.services.jcr.impl.dataflow.persistent.SimplePersistedSize;
 import org.exoplatform.services.jcr.impl.dataflow.persistent.TestWorkspaceStorageCacheInClusterMode;
+import org.exoplatform.services.jcr.impl.dataflow.persistent.WorkspacePersistentDataManager;
 import org.exoplatform.services.jcr.impl.dataflow.persistent.infinispan.ISPNCacheWorkspaceStorageCache;
 import org.exoplatform.services.jcr.impl.dataflow.persistent.infinispan.TesterISPNCacheWorkspaceStorageCache;
+import org.exoplatform.services.jcr.impl.dataflow.session.TransactionableResourceManager;
+import org.exoplatform.services.jcr.impl.dataflow.session.TransactionableResourceManagerListener;
 import org.exoplatform.services.jcr.impl.storage.SystemDataContainerHolder;
 import org.exoplatform.services.jcr.infinispan.ISPNCacheFactory;
 import org.exoplatform.services.jcr.storage.WorkspaceStorageConnection;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.jcr.PropertyType;
+import javax.jcr.RepositoryException;
+
+import jakarta.transaction.Status;
+import jakarta.transaction.Transaction;
+import jakarta.transaction.TransactionManager;
 
 /**
  * @author <a href="mailto:nfilotto@exoplatform.com">Nicolas Filotto</a>
@@ -69,8 +94,17 @@ import javax.jcr.PropertyType;
 public class TestISPNCacheWorkspaceStorageCacheInClusterMode extends TestWorkspaceStorageCacheInClusterMode<ISPNCacheWorkspaceStorageCache>
 {
 
-   @SuppressWarnings({"rawtypes", "unchecked"})
+   private static final String REPLICATED = "jar:/conf/standalone/cluster/test-infinispan-config.xml";
+
+   private static final String INVALIDATED = "jar:/conf/standalone/cluster/test-infinispan-config-invalidation.xml";
+
    public ISPNCacheWorkspaceStorageCache getCacheImpl() throws Exception
+   {
+      return getCacheImpl(REPLICATED);
+   }
+
+   @SuppressWarnings({"rawtypes", "unchecked"})
+   private ISPNCacheWorkspaceStorageCache getCacheImpl(String configuration) throws Exception
    {
       // Clear the Cache Factory to avoid getting several times the same cache
       Field singletonField = ISPNCacheFactory.class.getDeclaredField("CACHE_MANAGERS");
@@ -79,8 +113,7 @@ public class TestISPNCacheWorkspaceStorageCacheInClusterMode extends TestWorkspa
       Map backupMap = new HashMap(map);
       map.clear();
       ArrayList<SimpleParameterEntry> list = new ArrayList<SimpleParameterEntry>();
-      list.add(new SimpleParameterEntry(ISPNCacheFactory.INFINISPAN_CONFIG,
-         "jar:/conf/standalone/cluster/test-infinispan-config.xml"));
+      list.add(new SimpleParameterEntry(ISPNCacheFactory.INFINISPAN_CONFIG, configuration));
       list.add(new SimpleParameterEntry("infinispan-cluster-name", "TestISPNCacheWorkspaceStorageCacheInClusterMode"));
       list.add(new SimpleParameterEntry("jgroups-configuration", "jar:/conf/standalone/cluster/flush-udp.xml"));
       
@@ -107,7 +140,7 @@ public class TestISPNCacheWorkspaceStorageCacheInClusterMode extends TestWorkspa
    public void testACLBelowAFolderReplicatedWithItsOwnEntries() throws Exception
    {
       AccessControlList folderAcl = new AccessControlList("topOwner", aclEntries("folderEntry"));
-      inTwoServers((storage, cache1, manager2, cache2) -> {
+      inTwoServers(REPLICATED, (storage, server1, server2) -> {
          InternalQName[] privilegeable = {Constants.EXO_PRIVILEGEABLE};
          storage.put(FOLDER_ID, FOLDER_PATH, TOP_ID, privilegeable, new AccessControlList(null,
             folderAcl.getPermissionEntries()));
@@ -118,9 +151,9 @@ public class TestISPNCacheWorkspaceStorageCacheInClusterMode extends TestWorkspa
          log.add(ItemState.createAddedState(new PersistedPropertyData(FOLDER_ID + "-permissions", QPath.makeChildPath(
             FOLDER_PATH, Constants.EXO_PERMISSIONS), FOLDER_ID, 1, PropertyType.STRING, true,
             new ArrayList<ValueData>(), new SimplePersistedSize(0))));
-         cache1.onSaveItems(new TransactionChangesLog(log));
+         server1.getCache().onSaveItems(new TransactionChangesLog(log));
 
-         assertEquals("ACL of the file", folderAcl.dump(), ((NodeData)manager2.getItemData(FILE_ID)).getACL().dump());
+         assertEquals("ACL of the file", folderAcl.dump(), ((NodeData)server2.getItemData(FILE_ID)).getACL().dump());
       });
    }
 
@@ -130,18 +163,614 @@ public class TestISPNCacheWorkspaceStorageCacheInClusterMode extends TestWorkspa
     */
    public void testACLBelowAFolderReplicatedWithoutItsOwnEntries() throws Exception
    {
-      inTwoServers((storage, cache1, manager2, cache2) -> {
+      inTwoServers(REPLICATED, (storage, server1, server2) -> {
+         WorkspaceStorageCache cache2 = server2.getCache();
          NodeData folder = node(FOLDER_ID, FOLDER_PATH, TOP_ID, new InternalQName[0], TOP_ACL);
          PlainChangesLog log = new PlainChangesLogImpl();
          log.add(ItemState.createAddedState(folder));
-         cache1.onSaveItems(new TransactionChangesLog(log));
+         server1.getCache().onSaveItems(new TransactionChangesLog(log));
          assertNotNull("The folder is replicated", cache2.get(FOLDER_ID));
          cache2.remove(FOLDER_ID, folder);
 
-         assertEquals("ACL of the file", TOP_ACL.dump(), ((NodeData)manager2.getItemData(FILE_ID)).getACL().dump());
+         assertEquals("ACL of the file", TOP_ACL.dump(), ((NodeData)server2.getItemData(FILE_ID)).getACL().dump());
          assertEquals("Nodes read from the storage", Arrays.asList(FILE_ID, TOP_ID), storage.reads);
       });
    }
+
+   /**
+    * A server holds a file whose folder another one changes: each way to read the file gives the ACL of the storage,
+    * from the storage, then from the cache once the pass in the background is done.
+    */
+   public void testACLOfAFileWhoseFolderChanges() throws Exception
+   {
+      inEachMode(this::assertACLOfAFileWhoseFolderChanges);
+   }
+
+   private void assertACLOfAFileWhoseFolderChanges(NodeStorage storage, CacheableWorkspaceDataManager server1,
+      CacheableWorkspaceDataManager server2) throws Exception
+   {
+      for (Map.Entry<String, FileRead> way : READS.entrySet())
+      {
+         for (CacheableWorkspaceDataManager reader : new CacheableWorkspaceDataManager[]{server1, server2})
+         {
+            String message = "ACL of the file read " + way.getKey() + " on server " + (reader == server1 ? 1 : 2);
+            String former = way.getValue().read(reader).getACL().dump();
+            assertTrue("The file is cached", TesterISPNCacheWorkspaceStorageCache.hasInMemory(reader.getCache(),
+               FILE_ID));
+
+            AccessControlList folderAcl = changeFolder(storage, server1);
+            assertFalse(message + " before the change", folderAcl.dump().equals(former));
+            assertEquals(message, folderAcl.dump(), way.getValue().read(reader).getACL().dump());
+
+            for (CacheableWorkspaceDataManager server : new CacheableWorkspaceDataManager[]{server1, server2})
+            {
+               TesterISPNCacheWorkspaceStorageCache.removeChangedNodes(server.getCache());
+            }
+            assertEquals(message + " after the pass", folderAcl.dump(), way.getValue().read(reader).getACL().dump());
+            storage.reads.clear();
+            assertEquals(message + " from the cache", folderAcl.dump(), way.getValue().read(reader).getACL().dump());
+            assertEquals("Reads of the storage " + way.getKey(), Collections.emptyList(), storage.reads);
+
+            ((ISPNCacheWorkspaceStorageCache)server1.getCache()).clean();
+            ((ISPNCacheWorkspaceStorageCache)server2.getCache()).clean();
+         }
+      }
+   }
+
+   /**
+    * A read of the file begun before the change of its folder, on the server that saves or on the other one, ends after
+    * it: the next read gives the ACL of the storage, whether the pass in the background ran meanwhile or not.
+    */
+   public void testReadOfAFileBegunBeforeTheChangeOfItsFolder() throws Exception
+   {
+      inEachMode((storage, server1, server2) -> {
+         for (Map.Entry<String, FileRead> way : READS.entrySet())
+         {
+            for (CacheableWorkspaceDataManager reader : new CacheableWorkspaceDataManager[]{server1, server2})
+            {
+               for (boolean pass : new boolean[]{false, true})
+               {
+                  assertACLAfterAReadDuringTheChange(storage, server1, reader, way.getValue(), pass, "Read "
+                     + way.getKey() + " on server " + (reader == server1 ? 1 : 2) + (pass ? " with a pass" : ""));
+               }
+            }
+         }
+      });
+   }
+
+   private void assertACLAfterAReadDuringTheChange(NodeStorage storage, CacheableWorkspaceDataManager saver,
+      CacheableWorkspaceDataManager reader, FileRead read, boolean pass, String message) throws Exception
+   {
+      WorkspaceStorageCache cache = reader.getCache();
+      TesterISPNCacheWorkspaceStorageCache.removeChangedNodes(cache);
+      ((ISPNCacheWorkspaceStorageCache)cache).clean();
+      reader.getItemData(FOLDER_ID);
+      assertNotNull(message + ", the folder is cached", cache.get(FOLDER_ID));
+      AccessControlList[] folderAcl = new AccessControlList[1];
+      storage.duringNextRead = () -> {
+         folderAcl[0] = changeFolder(storage, saver);
+         if (pass)
+         {
+            TesterISPNCacheWorkspaceStorageCache.removeChangedNodes(cache);
+         }
+      };
+      read.read(reader);
+      assertNotNull(message + ", the folder is changed during the read", folderAcl[0]);
+      assertFalse(message + ", what the read gives is not cached", TesterISPNCacheWorkspaceStorageCache.hasInMemory(
+         cache, FILE_ID));
+
+      assertEquals(message, folderAcl[0].dump(), read.read(reader).getACL().dump());
+      TesterISPNCacheWorkspaceStorageCache.removeChangedNodes(cache);
+      assertEquals(message + ", after its end", folderAcl[0].dump(), read.read(reader).getACL().dump());
+   }
+
+   /**
+    * The first read of a transaction counts until the end of the transaction, which may give the same state later.
+    */
+   public void testReadInATransactionCountsUntilItsEnd() throws Exception
+   {
+      inTwoServers(REPLICATED, (storage, server1, server2) -> {
+         WorkspaceStorageCache cache2 = server2.getCache();
+         TransactionManager transactions = ((ISPNCacheWorkspaceStorageCache)cache2).getTransactionManager();
+         transactions.begin();
+         try
+         {
+            NodeData file = (NodeData)server2.getItemData(FILE_ID);
+            inAnotherThread(() -> changeFolder(storage, server1));
+            TesterISPNCacheWorkspaceStorageCache.removeChangedNodes(cache2);
+            cache2.put(file);
+            assertNull("The file is not cached while the transaction lasts", cache2.get(FILE_ID));
+         }
+         finally
+         {
+            transactions.commit();
+         }
+         TesterISPNCacheWorkspaceStorageCache.removeChangedNodes(cache2);
+         server2.getItemData(FILE_ID);
+         assertNotNull("The file is cached again after the transaction", cache2.get(FILE_ID));
+      });
+   }
+
+   /**
+    * A folder no cache holds gets its first permission entries: the ACL of a file read by its identifier, on the server
+    * that saves and on the other one, has these entries.
+    */
+   public void testFirstEntriesOfAFolderNoCacheHolds() throws Exception
+   {
+      inEachMode((storage, server1, server2) -> {
+         server1.getCache().remove(TOP_ID, server1.getCache().get(TOP_ID));
+         AccessControlList folderAcl = changeFolder(storage, server1);
+         for (CacheableWorkspaceDataManager server : new CacheableWorkspaceDataManager[]{server1, server2})
+         {
+            TesterISPNCacheWorkspaceStorageCache.removeChangedNodes(server.getCache());
+            assertNull("The folder is not cached", server.getCache().get(FOLDER_ID));
+            assertEquals("ACL of the file", folderAcl.dump(), fileACL(server));
+         }
+      });
+   }
+
+   /**
+    * The other server gives the file until the save of its folder is committed, learns that the folder has permission
+    * entries of its own, and only then reads the file again. Each server removes the file from its own memory.
+    */
+   public void testOrderOfTheStepsOfASave() throws Exception
+   {
+      inEachMode((storage, server1, server2) -> {
+         server1.getItemData(FILE_ID);
+         server2.getItemData(FILE_ID);
+         List<String> calls = new CopyOnWriteArrayList<String>();
+         storage.duringCommit = () -> calls.add("commit, file served " + (server1.getCache().get(FILE_ID) != null)
+            + " " + (server2.getCache().get(FILE_ID) != null));
+         server2.getCache().addListener(new WorkspaceStorageCacheListener()
+         {
+            public void onCacheEntryAdded(ItemData data)
+            {
+            }
+
+            public void onCacheEntryUpdated(ItemData data)
+            {
+            }
+
+            @Override
+            public void onOwnACLsSaved(Collection<String> ownerIds, Collection<String> permissionsIds)
+            {
+               calls.add(ownerIds + " " + permissionsIds + ", file served " + (server2.getCache().get(FILE_ID) != null));
+            }
+         });
+         changeFolder(storage, server1);
+
+         assertEquals(Arrays.asList("commit, file served true true", "[] [" + FOLDER_ID + "], file served true"),
+            calls);
+         assertNull("The file is read again after the save", server2.getCache().get(FILE_ID));
+         TesterISPNCacheWorkspaceStorageCache.removeChangedNodes(server1.getCache());
+         assertFalse("The file is removed", TesterISPNCacheWorkspaceStorageCache.hasInMemory(server1.getCache(),
+            FILE_ID));
+         assertTrue("The other server removes it itself", TesterISPNCacheWorkspaceStorageCache.hasInMemory(server2
+            .getCache(), FILE_ID));
+      });
+   }
+
+   /**
+    * A folder with its own permission entries is added below a folder just changed, and is not cached: the ACL of a file
+    * below it, read by its identifier, has its entries on both servers.
+    */
+   public void testFolderAddedBelowAChangedOne() throws Exception
+   {
+      inEachMode((storage, server1, server2) -> {
+         changeFolder(storage, server1);
+         AccessControlList addedAcl = new AccessControlList("topOwner", aclEntries("addedEntry"));
+         QPath addedPath = QPath.makeChildPath(FOLDER_PATH, new QName("", "acl-added"), 1, "acl-added");
+         QPath addedFilePath = QPath.makeChildPath(addedPath, new QName("", "acl-addedFile"), 1, "acl-addedFile");
+         storage.put("acl-added", addedPath, FOLDER_ID, PRIVILEGEABLE, new AccessControlList(null,
+            addedAcl.getPermissionEntries()));
+         storage.put("acl-addedFile", addedFilePath, "acl-added", new InternalQName[0], null);
+         PlainChangesLog log = new PlainChangesLogImpl();
+         log.add(ItemState.createAddedState(node("acl-added", addedPath, FOLDER_ID, PRIVILEGEABLE, addedAcl)));
+         log.add(ItemState.createAddedState(node("acl-addedFile", addedFilePath, "acl-added", new InternalQName[0],
+            addedAcl)));
+         server1.save(new TransactionChangesLog(log));
+
+         for (CacheableWorkspaceDataManager server : new CacheableWorkspaceDataManager[]{server1, server2})
+         {
+            assertNull("The added folder is not cached", server.getCache().get("acl-added"));
+            assertEquals("ACL of the added file", addedAcl.dump(), ((NodeData)server.getItemData("acl-addedFile"))
+               .getACL().dump());
+         }
+      });
+   }
+
+   /**
+    * A file loses its own permission entries on a server while another one changes its folder.
+    */
+   public void testFileLosesItsEntriesWhileItsFolderChanges() throws Exception
+   {
+      inEachMode((storage, server1, server2) -> {
+         storage.put(FILE_ID, FILE_PATH, FOLDER_ID, PRIVILEGEABLE, new AccessControlList(null, aclEntries("fileEntry")));
+         assertEquals("fileEntry", ((NodeData)server1.getItemData(FILE_ID)).getACL().getPermissionEntries().get(0)
+            .getIdentity());
+         PlainChangesLog log = new PlainChangesLogImpl();
+         log.add(ItemState.createDeletedState(permissions(FILE_ID, FILE_PATH)));
+         log.add(new ItemState(node(FILE_ID, FILE_PATH, FOLDER_ID, new InternalQName[0], TOP_ACL),
+            ItemState.MIXIN_CHANGED, false, null));
+         assertACLOfAFileSavedWhileItsFolderChanges(log, storage, server1, server2);
+      });
+   }
+
+   /**
+    * A file is added on a server while another one changes its folder.
+    */
+   public void testFileAddedWhileItsFolderChanges() throws Exception
+   {
+      inEachMode((storage, server1, server2) -> {
+         server1.getItemData(FOLDER_ID);
+         PlainChangesLog log = new PlainChangesLogImpl();
+         log.add(ItemState.createAddedState(node(FILE_ID, FILE_PATH, FOLDER_ID, new InternalQName[0], TOP_ACL)));
+         assertACLOfAFileSavedWhileItsFolderChanges(log, storage, server1, server2);
+      });
+   }
+
+   /**
+    * Saves the changes of the file on the first server, the second one changing the folder and doing its pass between
+    * the time the first one computes the ACL of the file and its commit.
+    */
+   private void assertACLOfAFileSavedWhileItsFolderChanges(PlainChangesLog log, NodeStorage storage,
+      CacheableWorkspaceDataManager server1, CacheableWorkspaceDataManager server2) throws Exception
+   {
+      AccessControlList[] folderAcl = new AccessControlList[1];
+      server1.addItemPersistenceListener(new MandatoryItemsPersistenceListener()
+      {
+         public boolean isTXAware()
+         {
+            return true;
+         }
+
+         public void onSaveItems(ItemStateChangesLog itemStates)
+         {
+            inAnotherThread(() -> {
+               storage.put(FILE_ID, FILE_PATH, FOLDER_ID, new InternalQName[0], null);
+               folderAcl[0] = changeFolder(storage, server2);
+               TesterISPNCacheWorkspaceStorageCache.removeChangedNodes(server2.getCache());
+            });
+         }
+      });
+      server1.save(new TransactionChangesLog(log));
+
+      assertNotNull("The folder is changed during the save", folderAcl[0]);
+      for (CacheableWorkspaceDataManager server : new CacheableWorkspaceDataManager[]{server1, server2})
+      {
+         String message = "ACL of the file on server " + (server == server1 ? 1 : 2);
+         assertEquals(message, folderAcl[0].dump(), fileACL(server));
+         TesterISPNCacheWorkspaceStorageCache.removeChangedNodes(server.getCache());
+         assertEquals(message + " after the pass", folderAcl[0].dump(), fileACL(server));
+      }
+   }
+
+   /**
+    * A folder is moved, with a move that does not list the items below, in the same save as a change of its permission
+    * entries or of the ones of a node below it, before or after this change: a file below them has the ACL of the
+    * storage on each server, whether the path it is cached with has the identifiers of the nodes above it or not.
+    */
+   public void testNodeChangedInTheSaveThatMovesItsFolder() throws Exception
+   {
+      inEachMode((storage, server1, server2) -> {
+         for (String changedId : new String[]{FOLDER_ID, FILE_ID})
+         {
+            for (boolean moveFirst : new boolean[]{false, true})
+            {
+               for (boolean identified : new boolean[]{true, false})
+               {
+                  String message = changedId + " changed " + (moveFirst ? "after" : "before") + " the move, path with"
+                     + (identified ? "" : "out") + " identifiers";
+                  CacheableWorkspaceDataManager[] both = {server1, server2};
+                  for (CacheableWorkspaceDataManager[] holders : new CacheableWorkspaceDataManager[][]{both, {server2}})
+                  {
+                     AccessControlList acl = cacheSubFile(storage, both, identified, holders);
+                     putMovedTree(storage, changedId, acl);
+                     PlainChangesLog log = new PlainChangesLogImpl();
+                     if (moveFirst)
+                     {
+                        addMove(log);
+                     }
+                     addChange(log, changedId, moveFirst ? MOVED_PATH : FOLDER_PATH, acl);
+                     if (!moveFirst)
+                     {
+                        addMove(log);
+                     }
+                     server1.save(new TransactionChangesLog(log));
+                     assertACL(message + (holders == both ? "" : ", cached on the other server only"), acl, both,
+                        SUB_FILE_ID);
+                  }
+               }
+            }
+         }
+      });
+   }
+
+   /**
+    * A folder or a node below it, changed by a server while the other one saves the move.
+    */
+   public void testNodeChangedWhileItsFolderIsMoved() throws Exception
+   {
+      inEachMode((storage, server1, server2) -> {
+         Action[] duringSave = new Action[1];
+         server1.addItemPersistenceListener(new MandatoryItemsPersistenceListener()
+         {
+            public boolean isTXAware()
+            {
+               return true;
+            }
+
+            public void onSaveItems(ItemStateChangesLog itemStates)
+            {
+               inAnotherThread(duringSave[0]);
+            }
+         });
+         CacheableWorkspaceDataManager[] both = {server1, server2};
+         for (String changedId : new String[]{FOLDER_ID, FILE_ID})
+         {
+            for (boolean listed : new boolean[]{false, true})
+            {
+               for (boolean identified : new boolean[]{true, false})
+               {
+                  AccessControlList acl = cacheSubFile(storage, both, identified, both);
+                  duringSave[0] = () -> {
+                     PlainChangesLog change = new PlainChangesLogImpl();
+                     addChange(change, changedId, FOLDER_PATH, acl);
+                     server2.save(new TransactionChangesLog(change));
+                     putMovedTree(storage, changedId, acl);
+                  };
+                  PlainChangesLog move = new PlainChangesLogImpl();
+                  addMove(move);
+                  if (listed)
+                  {
+                     QPath filePath = QPath.makeChildPath(MOVED_PATH, new QName("", FILE_ID), 1);
+                     QPath subPath = QPath.makeChildPath(filePath, new QName("", SUB_FILE_ID), 1);
+                     move.add(new ItemState(node(FILE_ID, filePath, FOLDER_ID, new InternalQName[0], TOP_ACL),
+                        ItemState.RENAMED, false, null, false, false));
+                     move.add(new ItemState(node(SUB_FILE_ID, subPath, FILE_ID, new InternalQName[0], TOP_ACL),
+                        ItemState.RENAMED, false, null, false, false));
+                     move.getAllStates().removeIf(ItemState::isPathChanged);
+                  }
+                  server1.save(new TransactionChangesLog(move));
+                  assertACL(changedId + " changed during the move" + (listed ? " with its descendants" : "")
+                     + ", path with" + (identified ? "" : "out") + " identifiers", acl, both, SUB_FILE_ID);
+               }
+            }
+         }
+      });
+   }
+
+   /**
+    * Has the given servers hold a file below the file, which gets its whole ACL from the top node.
+    *
+    * @param identified whether the path of the file has the identifiers of the nodes above it
+    * @return the ACL to give to a node above the file
+    */
+   private static AccessControlList cacheSubFile(NodeStorage storage, CacheableWorkspaceDataManager[] servers,
+      boolean identified, CacheableWorkspaceDataManager... holders) throws Exception
+   {
+      InternalQName[] none = new InternalQName[0];
+      storage.put(FOLDER_ID, FOLDER_PATH, TOP_ID, none, null);
+      storage.put(FILE_ID, FILE_PATH, FOLDER_ID, none, null);
+      storage.put(SUB_FILE_ID, identified ? subFilePath(FOLDER_PATH) : QPath.makeChildPath(QPath.makeChildPath(
+         QPath.makeChildPath(TOP_PATH, new QName("", FOLDER_ID), 1), new QName("", FILE_ID), 1), new QName("",
+            SUB_FILE_ID), 1), FILE_ID, none, null);
+      for (CacheableWorkspaceDataManager server : servers)
+      {
+         TesterISPNCacheWorkspaceStorageCache.removeChangedNodes(server.getCache());
+         ((ISPNCacheWorkspaceStorageCache)server.getCache()).clean();
+      }
+      for (CacheableWorkspaceDataManager holder : holders)
+      {
+         assertEquals("ACL before the save", TOP_ACL.dump(), ((NodeData)holder.getItemData(SUB_FILE_ID)).getACL()
+            .dump());
+         assertTrue("The file is cached", TesterISPNCacheWorkspaceStorageCache.hasInMemory(holder.getCache(),
+            SUB_FILE_ID));
+      }
+      return new AccessControlList("topOwner", aclEntries("folderEntry" + storage.folderChanges.incrementAndGet()));
+   }
+
+   /**
+    * Checks the ACL of nodes, read by their identifier on each server before the pass in the background and after it.
+    */
+   private static void assertACL(String message, AccessControlList acl, CacheableWorkspaceDataManager[] servers,
+      String... ids) throws Exception
+   {
+      for (CacheableWorkspaceDataManager server : servers)
+      {
+         String onServer = message + ", server " + (server == servers[0] ? 1 : 2) + ", ";
+         for (String id : ids)
+         {
+            assertEquals(onServer + id, acl.dump(), ((NodeData)server.getItemData(id)).getACL().dump());
+         }
+         TesterISPNCacheWorkspaceStorageCache.removeChangedNodes(server.getCache());
+         for (String id : ids)
+         {
+            assertEquals(onServer + id + " after the pass", acl.dump(), ((NodeData)server.getItemData(id)).getACL()
+               .dump());
+         }
+      }
+   }
+
+   private static QPath childPath(QPath parentPath, String id)
+   {
+      return QPath.makeChildPath(parentPath, new QName("", id), 1, id);
+   }
+
+   private static void putMovedTree(NodeStorage storage, String changedId, AccessControlList acl)
+   {
+      InternalQName[] none = new InternalQName[0];
+      QPath folderPath = QPath.makeChildPath(TOP_PATH, new QName("", "acl-moved"), 1, FOLDER_ID);
+      AccessControlList own = new AccessControlList(null, acl.getPermissionEntries());
+      boolean folder = FOLDER_ID.equals(changedId);
+      storage.put(FOLDER_ID, folderPath, TOP_ID, folder ? PRIVILEGEABLE : none, folder ? own : null);
+      storage.put(FILE_ID, childPath(folderPath, FILE_ID), FOLDER_ID, folder ? none : PRIVILEGEABLE, folder ? null
+         : own);
+      storage.put(SUB_FILE_ID, subFilePath(folderPath), FILE_ID, none, null);
+   }
+
+   private static QPath subFilePath(QPath folderPath)
+   {
+      return childPath(childPath(folderPath, FILE_ID), SUB_FILE_ID);
+   }
+
+   private static void addChange(PlainChangesLog log, String id, QPath folderPath, AccessControlList acl)
+   {
+      boolean folder = FOLDER_ID.equals(id);
+      QPath path = folder ? folderPath : QPath.makeChildPath(folderPath, new QName("", FILE_ID), 1);
+      log.add(new ItemState(node(id, path, folder ? TOP_ID : FOLDER_ID, PRIVILEGEABLE, acl), ItemState.MIXIN_CHANGED,
+         false, null));
+      log.add(ItemState.createAddedState(permissions(id, path)));
+   }
+
+   /**
+    * Adds the states of a move of the folder that does not list the items below.
+    */
+   private static void addMove(PlainChangesLog log)
+   {
+      NodeData former = node(FOLDER_ID, FOLDER_PATH, TOP_ID, new InternalQName[0], TOP_ACL);
+      for (ItemState state : log.getAllStates())
+      {
+         former = state.isMixinChanged() && FOLDER_ID.equals(state.getData().getIdentifier())
+            ? (NodeData)state.getData() : former;
+      }
+      NodeData moved = node(FOLDER_ID, MOVED_PATH, TOP_ID, former.getMixinTypeNames(), former.getACL());
+      log.add(new ItemState(former, ItemState.DELETED, true, null, false, true));
+      log.add(new ItemState(moved, ItemState.PATH_CHANGED, false, null, false, false, FOLDER_PATH));
+      log.add(new ItemState(moved, ItemState.RENAMED, true, null, false, true));
+   }
+
+   /**
+    * A read in a transaction which ends meanwhile gives its result and ends: the files are cached again after a later
+    * change.
+    */
+   public void testReadInATransactionThatEndsMeanwhile() throws Exception
+   {
+      inTwoServers(REPLICATED, (storage, server1, server2) -> {
+         TransactionManager transactions = ((ISPNCacheWorkspaceStorageCache)server2.getCache()).getTransactionManager();
+         Transaction ending = (Transaction)Proxy.newProxyInstance(getClass().getClassLoader(),
+            new Class<?>[]{Transaction.class}, (proxy, method, args) -> {
+               switch (method.getName())
+               {
+                  case "getStatus" :
+                     return Status.STATUS_ACTIVE;
+                  case "registerSynchronization" :
+                     throw new IllegalStateException("The transaction is not active");
+                  case "hashCode" :
+                     return System.identityHashCode(proxy);
+                  case "equals" :
+                     return proxy == args[0];
+                  default :
+                     return null;
+               }
+            });
+         Field field = WorkspacePersistentDataManager.class.getDeclaredField("transactionManager");
+         field.setAccessible(true);
+         field.set(server2, Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[]{TransactionManager.class},
+            (proxy, method, args) -> "getTransaction".equals(method.getName()) ? ending : method.invoke(transactions,
+               args)));
+         try
+         {
+            assertEquals("ACL of the file", TOP_ACL.dump(), fileACL(server2));
+         }
+         finally
+         {
+            field.set(server2, transactions);
+         }
+         AccessControlList folderAcl = changeFolder(storage, server1);
+         TesterISPNCacheWorkspaceStorageCache.removeChangedNodes(server2.getCache());
+
+         assertEquals("ACL of the file", folderAcl.dump(), fileACL(server2));
+         assertNotNull("The file is cached again", server2.getCache().get(FILE_ID));
+      });
+   }
+
+   /**
+    * A save the storage refuses leaves the files of the caches.
+    */
+   public void testFilesStayCachedAfterASaveThatFails() throws Exception
+   {
+      inEachMode((storage, server1, server2) -> {
+         server1.getItemData(FILE_ID);
+         server2.getItemData(FILE_ID);
+         storage.refuseSaves = true;
+         try
+         {
+            changeFolder(storage, server1);
+            fail("The save must fail");
+         }
+         catch (RepositoryException e)
+         {
+            assertNotNull("The file is cached on the server that saves", server1.getCache().get(FILE_ID));
+            assertNotNull("The file is cached on the other server", server2.getCache().get(FILE_ID));
+         }
+      });
+   }
+
+   /**
+    * A save of a user transaction that another thread rolls back, as after a timeout, ends with the transaction: the
+    * files are cached again after a later change.
+    */
+   public void testSaveOfATransactionRolledBackByAnotherThread() throws Exception
+   {
+      inTwoServers(REPLICATED, (storage, server1, server2) -> {
+         WorkspaceStorageCache cache = server1.getCache();
+         CacheableWorkspaceDataManager inUserTransaction =
+            new CacheableWorkspaceDataManager((WorkspaceEntry)repository.getWorkspaceContainer("ws").getComponent(
+               WorkspaceEntry.class), storage, cache, new SystemDataContainerHolder(storage),
+               new TransactionWithoutCallbacks(container.getContext()));
+         TransactionManager transactions = ((ISPNCacheWorkspaceStorageCache)cache).getTransactionManager();
+         transactions.begin();
+         try
+         {
+            changeFolder(storage, inUserTransaction);
+         }
+         finally
+         {
+            transactions.rollback();
+         }
+         AccessControlList folderAcl = changeFolder(storage, server2);
+         TesterISPNCacheWorkspaceStorageCache.removeChangedNodes(cache);
+
+         assertEquals("ACL of the file", folderAcl.dump(), fileACL(server1));
+         assertNotNull("The file is cached again", cache.get(FILE_ID));
+      });
+   }
+
+   /**
+    * The user transaction of a save. Its listeners belong to its thread: they are not called when another one ends it.
+    */
+   private static class TransactionWithoutCallbacks extends TransactionableResourceManager
+   {
+      TransactionWithoutCallbacks(ExoContainerContext context)
+      {
+         super(context);
+      }
+
+      @Override
+      public boolean isGlobalTxActive()
+      {
+         return true;
+      }
+
+      @Override
+      public void addListener(TransactionableResourceManagerListener listener)
+      {
+      }
+
+      @Override
+      public void putSharedObject(String key, Object value)
+      {
+      }
+
+      @Override
+      public <T> T getSharedObject(String key)
+      {
+         return null;
+      }
+   }
+
+   private static final InternalQName[] PRIVILEGEABLE = {Constants.EXO_PRIVILEGEABLE};
 
    private static final String TOP_ID = "acl-top";
 
@@ -149,26 +778,126 @@ public class TestISPNCacheWorkspaceStorageCacheInClusterMode extends TestWorkspa
 
    private static final String FILE_ID = "acl-file";
 
+   private static final String SUB_FILE_ID = "acl-subFile";
+
    private static final QPath TOP_PATH = new QPath(new QPathEntry[]{new QPathEntry("", TOP_ID, 1, TOP_ID)});
 
    private static final QPath FOLDER_PATH = QPath.makeChildPath(TOP_PATH, new QName("", FOLDER_ID), 1, FOLDER_ID);
 
    private static final QPath FILE_PATH = QPath.makeChildPath(FOLDER_PATH, new QName("", FILE_ID), 1, FILE_ID);
 
+   /**
+    * The path a move gives to the folder, without its identifier
+    */
+   private static final QPath MOVED_PATH = QPath.makeChildPath(TOP_PATH, new QName("", "acl-moved"), 1);
+
    private static final AccessControlList TOP_ACL = new AccessControlList("topOwner", aclEntries("topEntry"));
 
-   private interface TwoServers
+   private interface FileRead
    {
-      void run(NodeStorage storage, WorkspaceStorageCache cache1, CacheableWorkspaceDataManager manager2,
-         WorkspaceStorageCache cache2) throws Exception;
+      NodeData read(CacheableWorkspaceDataManager server) throws Exception;
    }
 
    /**
-    * Runs a scenario with the replicated caches of two servers and the data manager of the second one, over a storage
-    * which holds a top node with its own ACL, a folder below it and a file below the folder. The first cache holds the
-    * top node.
+    * The ways to read the file, each one from its folder but by its identifier.
     */
-   private void inTwoServers(TwoServers scenario) throws Exception
+   private static final Map<String, FileRead> READS = new LinkedHashMap<String, FileRead>();
+
+   static
+   {
+      READS.put("by identifier", server -> (NodeData)server.getItemData(FILE_ID));
+      READS.put("by name", server -> (NodeData)server.getItemData((NodeData)server.getItemData(FOLDER_ID),
+         new QPathEntry("", FILE_ID, 1), ItemType.NODE));
+      READS.put("with the children", server -> server.getChildNodesData((NodeData)server.getItemData(FOLDER_ID)).get(0));
+      READS.put("with a page of children", server -> {
+         List<NodeData> page = new ArrayList<NodeData>();
+         server.getChildNodesDataByPage((NodeData)server.getItemData(FOLDER_ID), 0, 0, 10, page);
+         return page.get(0);
+      });
+      READS.put("by pattern", server -> server.getChildNodesData((NodeData)server.getItemData(FOLDER_ID),
+         Collections.<QPathEntryFilter> singletonList(new PatternQPathEntryFilter(new PatternQPathEntry("",
+            "acl-f*", -1)))).get(0));
+   }
+
+   private static String fileACL(CacheableWorkspaceDataManager server) throws Exception
+   {
+      return READS.get("by identifier").read(server).getACL().dump();
+   }
+
+   /**
+    * Gives the folder an only permission entry of its own, another one each time, in the storage and with a save of a
+    * server.
+    *
+    * @return the ACL of the folder
+    */
+   private static AccessControlList changeFolder(NodeStorage storage, CacheableWorkspaceDataManager server)
+      throws RepositoryException
+   {
+      AccessControlList acl =
+         new AccessControlList("topOwner", aclEntries("folderEntry" + storage.folderChanges.incrementAndGet()));
+      storage.put(FOLDER_ID, FOLDER_PATH, TOP_ID, PRIVILEGEABLE, new AccessControlList(null,
+         acl.getPermissionEntries()));
+      PlainChangesLog log = new PlainChangesLogImpl();
+      log.add(new ItemState(node(FOLDER_ID, FOLDER_PATH, TOP_ID, PRIVILEGEABLE, acl), ItemState.MIXIN_CHANGED, false,
+         null));
+      log.add(ItemState.createAddedState(permissions(FOLDER_ID, FOLDER_PATH)));
+      server.save(new TransactionChangesLog(log));
+      return acl;
+   }
+
+   private static PropertyData permissions(String nodeId, QPath nodePath)
+   {
+      return new PersistedPropertyData(nodeId + "-permissions", QPath.makeChildPath(nodePath,
+         Constants.EXO_PERMISSIONS), nodeId, 1, PropertyType.STRING, true, new ArrayList<ValueData>(),
+         new SimplePersistedSize(0));
+   }
+
+   private interface Action
+   {
+      void run() throws Exception;
+   }
+
+   /**
+    * Runs an action out of the transaction of the current thread.
+    */
+   private static void inAnotherThread(Action action)
+   {
+      try
+      {
+         CompletableFuture.runAsync(() -> {
+            try
+            {
+               action.run();
+            }
+            catch (Exception e)
+            {
+               throw new IllegalStateException(e);
+            }
+         }).get(60, TimeUnit.SECONDS);
+      }
+      catch (Exception e)
+      {
+         throw new IllegalStateException(e);
+      }
+   }
+
+   private interface TwoServers
+   {
+      void run(NodeStorage storage, CacheableWorkspaceDataManager server1, CacheableWorkspaceDataManager server2)
+         throws Exception;
+   }
+
+   private void inEachMode(TwoServers scenario) throws Exception
+   {
+      inTwoServers(REPLICATED, scenario);
+      inTwoServers(INVALIDATED, scenario);
+   }
+
+   /**
+    * Runs a scenario with the data managers of two servers whose caches form a cluster, over a storage which holds a top
+    * node with its own ACL, a folder below it and a file below the folder. The first cache holds the top node.
+    */
+   private void inTwoServers(String configuration, TwoServers scenario) throws Exception
    {
       NodeStorage storage = new NodeStorage();
       InternalQName[] both = {Constants.EXO_OWNEABLE, Constants.EXO_PRIVILEGEABLE};
@@ -176,36 +905,30 @@ public class TestISPNCacheWorkspaceStorageCacheInClusterMode extends TestWorkspa
       storage.put(FOLDER_ID, FOLDER_PATH, TOP_ID, new InternalQName[0], null);
       storage.put(FILE_ID, FILE_PATH, FOLDER_ID, new InternalQName[0], null);
 
-      ISPNCacheWorkspaceStorageCache cache1 = null;
-      ISPNCacheWorkspaceStorageCache cache2 = null;
-      CacheableWorkspaceDataManager manager2 = null;
+      List<CacheableWorkspaceDataManager> servers = new ArrayList<CacheableWorkspaceDataManager>();
       try
       {
-         cache1 = getCacheImpl();
-         cache2 = getCacheImpl();
-         WorkspaceEntry entry =
-            (WorkspaceEntry)repository.getWorkspaceContainer("ws").getComponent(WorkspaceEntry.class);
-         manager2 =
-            new CacheableWorkspaceDataManager(entry, storage, cache2, new SystemDataContainerHolder(storage));
-         manager2.start();
-         assertTrue("The filters are loaded", manager2.reloadFilters());
-         cache1.put(node(TOP_ID, TOP_PATH, null, both, TOP_ACL));
+         for (int i = 0; i < 2; i++)
+         {
+            WorkspaceEntry entry =
+               (WorkspaceEntry)repository.getWorkspaceContainer("ws").getComponent(WorkspaceEntry.class);
+            CacheableWorkspaceDataManager server =
+               new CacheableWorkspaceDataManager(entry, storage, getCacheImpl(configuration),
+                  new SystemDataContainerHolder(storage));
+            servers.add(server);
+            server.start();
+            assertTrue("The filters are loaded", server.reloadFilters());
+         }
+         servers.get(0).getCache().put(node(TOP_ID, TOP_PATH, null, both, TOP_ACL));
 
-         scenario.run(storage, cache1, manager2, cache2);
+         scenario.run(storage, servers.get(0), servers.get(1));
       }
       finally
       {
-         if (manager2 != null)
+         for (CacheableWorkspaceDataManager server : servers)
          {
-            manager2.stop();
-         }
-         if (cache1 != null)
-         {
-            finalize(cache1);
-         }
-         if (cache2 != null)
-         {
-            finalize(cache2);
+            server.stop();
+            finalize((ISPNCacheWorkspaceStorageCache)server.getCache());
          }
       }
    }
@@ -221,14 +944,61 @@ public class TestISPNCacheWorkspaceStorageCacheInClusterMode extends TestWorkspa
    }
 
    /**
-    * A storage giving its nodes by identifier, with the part of the ACL each one has of its own, which keeps the
-    * identifiers read.
+    * A storage giving its nodes by identifier, with the part of the ACL each one has of its own, or from their parent,
+    * with their whole ACL, which keeps the identifiers read. The tests put the nodes a save changes themselves.
     */
    private class NodeStorage extends TestWorkspaceDataContainer
    {
       private final Map<String, NodeData> nodes = new ConcurrentHashMap<String, NodeData>();
 
       private final List<String> reads = new CopyOnWriteArrayList<String>();
+
+      /**
+       * What happens once the next read has its result, before it gives it
+       */
+      private volatile Action duringNextRead;
+
+      private volatile Action duringCommit;
+
+      private volatile boolean refuseSaves;
+
+      private final AtomicInteger folderChanges = new AtomicInteger();
+
+      private <T> T read(String what, T result) throws RepositoryException
+      {
+         reads.add(what);
+         Action action = duringNextRead;
+         duringNextRead = null;
+         if (action != null)
+         {
+            try
+            {
+               action.run();
+            }
+            catch (Exception e)
+            {
+               throw new RepositoryException(e);
+            }
+         }
+         return result;
+      }
+
+      private List<NodeData> children(NodeData parent)
+      {
+         List<NodeData> children = new ArrayList<NodeData>();
+         for (NodeData child : nodes.values())
+         {
+            if (parent.getIdentifier().equals(child.getParentIdentifier()))
+            {
+               AccessControlList own = child.getACL() == null ? new AccessControlList(null, null) : child.getACL();
+               children.add(node(child.getIdentifier(), child.getQPath(), child.getParentIdentifier(),
+                  child.getMixinTypeNames(), new AccessControlList(own.hasOwner() ? own.getOwner() : parent.getACL()
+                     .getOwner(), own.hasPermissions() ? own.getPermissionEntries() : parent.getACL()
+                     .getPermissionEntries())));
+            }
+         }
+         return children;
+      }
 
       void put(String id, QPath path, String parentId, InternalQName[] mixins, AccessControlList acl)
       {
@@ -241,10 +1011,102 @@ public class TestISPNCacheWorkspaceStorageCacheInClusterMode extends TestWorkspa
          return new TestWorkspaceStorageConnection()
          {
             @Override
-            public ItemData getItemData(String identifier)
+            public ItemData getItemData(String identifier) throws RepositoryException
             {
-               reads.add(identifier);
-               return nodes.get(identifier);
+               return read(identifier, nodes.get(identifier));
+            }
+
+            @Override
+            public ItemData getItemData(NodeData parent, QPathEntry name, ItemType itemType) throws RepositoryException
+            {
+               for (NodeData child : children(parent))
+               {
+                  if (child.getQPath().getName().getName().equals(name.getName()))
+                  {
+                     return read("child of " + parent.getIdentifier(), child);
+                  }
+               }
+               return null;
+            }
+
+            @Override
+            public List<NodeData> getChildNodesData(NodeData parent) throws RepositoryException
+            {
+               return read("children of " + parent.getIdentifier(), children(parent));
+            }
+
+            @Override
+            public List<NodeData> getChildNodesData(NodeData parent, List<QPathEntryFilter> patterns)
+               throws RepositoryException
+            {
+               return getChildNodesData(parent);
+            }
+
+            @Override
+            public boolean getChildNodesDataByPage(NodeData parent, int fromOrderNum, int offset, int pageSize,
+               List<NodeData> childs) throws RepositoryException
+            {
+               childs.addAll(getChildNodesData(parent));
+               return false;
+            }
+
+            @Override
+            public void add(NodeData data)
+            {
+            }
+
+            @Override
+            public void add(PropertyData data, ChangedSizeHandler sizeHandler)
+            {
+            }
+
+            @Override
+            public void update(NodeData data)
+            {
+            }
+
+            @Override
+            public void delete(NodeData data)
+            {
+            }
+
+            @Override
+            public void rename(NodeData data)
+            {
+            }
+
+            @Override
+            public void delete(PropertyData data, ChangedSizeHandler sizeHandler)
+            {
+            }
+
+            @Override
+            public void prepare()
+            {
+               if (refuseSaves)
+               {
+                  throw new IllegalStateException("The storage refuses the save");
+               }
+            }
+
+            @Override
+            public void commit()
+            {
+               if (duringCommit != null)
+               {
+                  inAnotherThread(duringCommit);
+               }
+            }
+
+            @Override
+            public void rollback()
+            {
+            }
+
+            @Override
+            public boolean isOpened()
+            {
+               return true;
             }
 
             @Override
