@@ -22,9 +22,11 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.util.ArrayDeque;
 import java.util.Calendar;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -65,6 +67,7 @@ import org.exoplatform.services.jcr.ext.index.persistent.api.JCRIndexingQueueDAO
 import org.exoplatform.services.jcr.ext.index.persistent.api.JCRIndexingService;
 import org.exoplatform.services.jcr.ext.index.persistent.api.TransientQueueEntrySet;
 import org.exoplatform.services.jcr.ext.index.persistent.entity.JCRIndexQueueEntity;
+import org.exoplatform.services.jcr.ext.index.persistent.model.QueueIdSample;
 import org.exoplatform.services.jcr.impl.core.query.ChangesFilterListsWrapper;
 import org.exoplatform.services.jcr.impl.core.query.IndexRecovery;
 import org.exoplatform.services.jcr.impl.core.query.QueryHandler;
@@ -82,10 +85,35 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
   public static final String                                  LAST_OPERATION_FILE_NAME              = "lastOperationID";
 
   /**
-   * Each queue operation is written in its own short transaction: the margin
-   * covers one, plus the clock difference between two cluster nodes
+   * The time given to an operation being written to the queue to be committed,
+   * each in its own short transaction, and to the clock difference between two
+   * cluster nodes. For the reads' lower bound: an operation committed more than
+   * 10 minutes after its id was given is read within a day, and applied
+   * after the operations queued meanwhile
    */
   public static final long                                    IN_FLIGHT_OPERATION_MARGIN            = 10L * 60 * 1000;
+
+  /**
+   * How often the greatest id of the queue is read, to find the ids that are
+   * settled
+   */
+  private static final long                                   QUEUE_ID_SAMPLE_PERIOD_NANOS          = TimeUnit.MINUTES.toNanos(1);
+
+  /**
+   * The age, by its date, from which an operation's id is settled: far beyond
+   * any clock difference between the cluster nodes
+   */
+  private static final long                                   SETTLED_BY_DATE_AGE_MILLIS            = TimeUnit.DAYS.toMillis(1);
+
+  /**
+   * How often the whole queue is read again to move the reads' lower bound
+   */
+  private static final long                                   WHOLE_READ_PERIOD_NANOS               = TimeUnit.DAYS.toNanos(1);
+
+  /**
+   * How long after a failed move of the reads' lower bound the next try waits
+   */
+  private static final long                                   FAILED_MOVE_RETRY_NANOS               = TimeUnit.MINUTES.toNanos(1);
 
   /**
    * In each workspace's index directory: an operation id up to which the index
@@ -143,6 +171,36 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
   private File                                                localLastOperationFile                = null;
 
   private final Map<String, WorkspaceIndex>                   workspaceIndexes                      = new ConcurrentHashMap<>();
+
+  private final Object                                        appliedUpToLock                       = new Object();
+
+  // An operation id up to which this node applied every operation of the queue,
+  // see appliedUpTo(). Guarded by appliedUpToLock, as the next two fields
+  private long                                                appliedUpTo;
+
+  // The removals of this node's marks in progress
+  private int                                                 markRemovals;
+
+  // Counts the starts and the ends of the removals of this node's marks
+  private long                                                markRemovalSteps;
+
+  // The queue consumer's task alone moves appliedUpTo: its thread alone reads
+  // and writes the next six fields
+  private final Deque<QueueIdSample>                          queueIdSamples                        = new ArrayDeque<>();
+
+  // The greatest id of the samples older than the margin
+  private long                                                settledSampleId;
+
+  // A sample matured and no move has used it yet
+  private boolean                                             sampleMatured;
+
+  // markRemovalSteps at the last read of the whole queue, -1 before the first
+  private long                                                wholeReadRemovalSteps                 = -1;
+
+  private long                                                wholeReadNanoTime;
+
+  // The time of the last move, when it failed
+  private Long                                                failedMoveNanoTime;
 
   private int                                                 batchNumber                           = 100;
 
@@ -264,7 +322,8 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
     // The index changes of the last period are still in memory: written to the
     // queue now, the other nodes apply them. This run waits on the service's
     // monitor for a run of the producer, or of the consumer, that started before
-    // the shutdown: the consumer's run ends after its current batch
+    // the shutdown: the consumer's run ends after its current batch, and one
+    // still moving the reads' lower bound, outside that monitor, starts no pass
     keepingItsSchedule("queue producer at stop", this::persistQueueOperations).run();
     // After the queue, so that the stored id includes the operations just added,
     // and after a run of the persister that started before the shutdown
@@ -273,6 +332,154 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
       // Otherwise this node neither queued nor applied an operation since its start
       keepingItsSchedule("last operation id persister at stop", this::persistLastOperationId).run();
     }
+  }
+
+  /**
+   * The id after which the operations this node did not apply are read. It is
+   * only a lower bound of the reads, kept in memory and never written: every
+   * operation up to it was applied by this node. {@link #moveAppliedUpTo()}
+   * moves it, on the evidence of the database only. The removal of this node's
+   * marks runs beside it: the id reads 0 while a removal runs and is 0 when it
+   * ends, and a value that a move or the marker writer computed across the start
+   * or the end of a removal is dropped. A removal that starts after a read of
+   * the id can hide, from that one read, operations it gives back: the next
+   * pass, which starts from 0, reads them.
+   *
+   * @return the id, 0 while this node's marks are being removed
+   */
+  long appliedUpTo() {
+    synchronized (appliedUpToLock) {
+      return markRemovals > 0 ? 0 : appliedUpTo;
+    }
+  }
+
+  /**
+   * @return the node's monotonic time, in nanoseconds, which neither the rows'
+   *         dates nor a change of the clock move
+   */
+  long nanoTime() {
+    return System.nanoTime();
+  }
+
+  /**
+   * Moves {@link #appliedUpTo()}. The queue consumer's task alone calls it,
+   * before its pass and outside the lock of {@link #processIndexingQueue()}, so
+   * that a save never waits for these reads. It has its own request life cycle,
+   * and each read its own transaction.
+   * <p>
+   * The greatest id of the queue, read at most once a minute, is settled
+   * {@link #IN_FLIGHT_OPERATION_MARGIN} later. When such a sample matures, the
+   * operations this node did not mark are read from the present value, which
+   * becomes the settled id, or the id before the lowest of them when that one is
+   * lower: an operation that this node cannot apply keeps being read. At the
+   * first move, after a removal of this node's marks and once a day, they are
+   * read from the first operation, the greatest id queued more than one day
+   * before is settled too, and the value found replaces the present one even
+   * when lower: an operation committed more than 10 minutes after its id was
+   * given is read within a day, and applied after the operations queued
+   * meanwhile.
+   * <p>
+   * A failure is logged and leaves the value as it is; the next try comes a
+   * minute later at the earliest.
+   */
+  void moveAppliedUpTo() {
+    if (failedMoveNanoTime != null && nanoTime() - failedMoveNanoTime < FAILED_MOVE_RETRY_NANOS) {
+      return;
+    }
+    try {
+      RequestLifeCycle.begin(entityManagerService);
+      try {
+        readAppliedUpTo();
+      } finally {
+        RequestLifeCycle.end();
+      }
+      failedMoveNanoTime = null;
+    } catch (RuntimeException e) {
+      failedMoveNanoTime = nanoTime();
+      LOG.warn("Could not move the id after which the queue operations are read: it stays, next try in a minute", e);
+    }
+  }
+
+  private void readAppliedUpTo() {
+    long removalSteps;
+    long from;
+    synchronized (appliedUpToLock) {
+      removalSteps = markRemovalSteps;
+      from = appliedUpTo();
+    }
+    long now = nanoTime();
+    while (!queueIdSamples.isEmpty()
+        && now - queueIdSamples.peekFirst().nanoTime() >= TimeUnit.MILLISECONDS.toNanos(IN_FLIGHT_OPERATION_MARGIN)) {
+      settledSampleId = Math.max(settledSampleId, queueIdSamples.pollFirst().queueId());
+      sampleMatured = true;
+    }
+    QueueIdSample newest = queueIdSamples.peekLast();
+    if (newest == null || now - newest.nanoTime() >= QUEUE_ID_SAMPLE_PERIOD_NANOS) {
+      Long greatestId = indexingQueueDAO.findGreatestId();
+      // Timed after the read, so that the id is never settled early
+      queueIdSamples.addLast(new QueueIdSample(nanoTime(), greatestId == null ? 0 : greatestId));
+    }
+    boolean wholeQueue = removalSteps != wholeReadRemovalSteps || now - wholeReadNanoTime >= WHOLE_READ_PERIOD_NANOS;
+    long settledId = settledSampleId;
+    if (wholeQueue) {
+      Calendar before = Calendar.getInstance();
+      before.setTimeInMillis(before.getTimeInMillis() - SETTLED_BY_DATE_AGE_MILLIS);
+      Long greatestIdByDate = indexingQueueDAO.findGreatestIdQueuedBefore(before);
+      if (greatestIdByDate != null) {
+        settledId = Math.max(settledId, greatestIdByDate);
+      }
+      from = 0;
+    }
+    if (wholeQueue || (sampleMatured && settledId > from)) {
+      Long lowestNotApplied = indexingQueueDAO.findLowestOperationIdNotExecutedByClusterNode(clusterNodeName, from);
+      synchronized (appliedUpToLock) {
+        if (removalSteps != markRemovalSteps) {
+          return;
+        }
+        appliedUpTo = lowestNotApplied == null ? settledId : Math.min(settledId, lowestNotApplied - 1);
+      }
+      if (wholeQueue) {
+        wholeReadRemovalSteps = removalSteps;
+        wholeReadNanoTime = now;
+      }
+    }
+    sampleMatured = false;
+  }
+
+  private void startMarkRemoval() {
+    synchronized (appliedUpToLock) {
+      markRemovals++;
+      markRemovalSteps++;
+    }
+  }
+
+  private void endMarkRemoval() {
+    synchronized (appliedUpToLock) {
+      markRemovals--;
+      markRemovalSteps++;
+      appliedUpTo = 0;
+    }
+  }
+
+  /**
+   * @return the lowest id of the operations this node did not apply, or null
+   *         when it applied them all
+   */
+  private Long findLowestOperationIdNotApplied() {
+    long removalSteps;
+    long from;
+    synchronized (appliedUpToLock) {
+      removalSteps = markRemovalSteps;
+      from = appliedUpTo();
+    }
+    Long lowestNotApplied = indexingQueueDAO.findLowestOperationIdNotExecutedByClusterNode(clusterNodeName, from);
+    synchronized (appliedUpToLock) {
+      if (removalSteps == markRemovalSteps) {
+        return lowestNotApplied;
+      }
+    }
+    // Marks were removed below the id the read started from: read them all
+    return indexingQueueDAO.findLowestOperationIdNotExecutedByClusterNode(clusterNodeName, 0);
   }
 
   private static void awaitTermination(ScheduledExecutorService executor, String name) {
@@ -439,7 +646,7 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
     try {
       checkStoredLastOperationId();
       long lastOperationId = localLastOperationId.get();
-      Long lowestNotApplied = indexingQueueDAO.findLowestOperationIdNotExecutedByClusterNode(clusterNodeName);
+      Long lowestNotApplied = findLowestOperationIdNotApplied();
       return lowestNotApplied == null ? lastOperationId : Math.min(lastOperationId, lowestNotApplied - 1);
     } catch (Exception e) {
       LOG.warn("Could not read the lowest queue operation this node did not apply: the index markers stay as they are", e);
@@ -453,6 +660,19 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
       // This node's own index
       return;
     }
+    startMarkRemoval();
+    try {
+      moveTheMarksOfTheIndex(workspaceId, marker);
+    } finally {
+      endMarkRemoval();
+    }
+  }
+
+  /**
+   * Removes this node's marks from the operations of the workspace, then gives
+   * them back where the node of the marker had applied them
+   */
+  private void moveTheMarksOfTheIndex(String workspaceId, String[] marker) {
     int unmarked = 0;
     int batchSize;
     do {
@@ -497,7 +717,11 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
    * An operation whose id is below the other node's marker, but whose
    * transaction committed after the marker was written, was applied by that
    * node after its copy: the margin leaves the operations queued shortly before
-   * the marker to the queue, which gives them back to this node.
+   * the marker to the queue, which gives them back to this node. An operation
+   * committed more than 10 minutes after its id was given escapes that margin:
+   * when that node applies it, at its next read of the whole queue, after the
+   * copy but before this node takes the marks, this node gets its mark without
+   * its content.
    */
   @ExoTransactional
   int takeBackTheMarksOfABatch(String workspaceId, String indexNode, long indexLastOperationId, Calendar queuedBefore) {
@@ -640,7 +864,7 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
 
   @ExoTransactional
   public List<JCRIndexQueueEntity> findNextOperations(int offset, int batchNumber) {
-    return indexingQueueDAO.findAllOperationNotExecutedByClusterNode(offset, batchNumber, clusterNodeName);
+    return indexingQueueDAO.findAllOperationNotExecutedByClusterNode(offset, batchNumber, clusterNodeName, appliedUpTo());
   }
 
   @ExoTransactional
@@ -1062,25 +1286,7 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
     checkStoredLastOperationId();
 
     // Job to index operations retrieved from queue and not indexed locally
-    scheduleKeepingItsSchedule(queueConsumingJobService, "queue consumer", () -> {
-      if (indexingOperationIsRunning.get()) {
-        LOG.debug("Previous QUEUE indexing processing task is always executing, skip this execution");
-        return;
-      }
-      computeCurrentContainer();
-      RequestLifeCycle.begin(entityManagerService);
-      // Set once nothing before the try can throw, so that the finally always clears it
-      indexingOperationIsRunning.set(true);
-      try {
-        LOG.debug("Running JCR Index from DB QUEUE Task");
-        processIndexingQueue();
-      } catch (Exception e) {
-        LOG.error("Error while Running JCR nodes indexing operation", e);
-      } finally {
-        indexingOperationIsRunning.set(false);
-        RequestLifeCycle.end();
-      }
-    }, queueProcessingPeriod);
+    scheduleKeepingItsSchedule(queueConsumingJobService, "queue consumer", this::consumeQueue, queueProcessingPeriod);
 
     // Persist indexing operations made locally
     scheduleKeepingItsSchedule(queueProducingJobService,
@@ -1090,6 +1296,37 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
 
     // Persist last executed operation id when changed
     scheduleKeepingItsSchedule(filePersisterThread, "last operation id persister", this::persistLastOperationId, 10);
+  }
+
+  /**
+   * One run of the queue consumer's task: moves the reads' lower bound, then
+   * applies the operations of the queue
+   */
+  void consumeQueue() {
+    if (indexingOperationIsRunning.get()) {
+      LOG.debug("Previous QUEUE indexing processing task is always executing, skip this execution");
+      return;
+    }
+    computeCurrentContainer();
+    if (initialized) {
+      moveAppliedUpTo();
+    }
+    if (queueConsumingJobService.isShutdown()) {
+      // stop() did not wait for the move: no pass after it
+      return;
+    }
+    RequestLifeCycle.begin(entityManagerService);
+    // Set once nothing before the try can throw, so that the finally always clears it
+    indexingOperationIsRunning.set(true);
+    try {
+      LOG.debug("Running JCR Index from DB QUEUE Task");
+      processIndexingQueue();
+    } catch (Exception e) {
+      LOG.error("Error while Running JCR nodes indexing operation", e);
+    } finally {
+      indexingOperationIsRunning.set(false);
+      RequestLifeCycle.end();
+    }
   }
 
   /**

@@ -63,4 +63,16 @@
     <createSequence sequenceName="SEQ_JCR_INDEXING_QUEUE" startValue="1"/>
   </changeSet>
 
+  <!-- The operations of a removed node are deleted by its UUID -->
+  <changeSet author="jcr-index" id="1.0.0-exo-98430-01" dbms="hsqldb,mysql,postgresql">
+    <preConditions onFail="MARK_RAN">
+      <not>
+        <indexExists tableName="JCR_INDEXING_QUEUE" indexName="IDX_JCR_INDEXING_QUEUE_UUID"/>
+      </not>
+    </preConditions>
+    <createIndex tableName="JCR_INDEXING_QUEUE" indexName="IDX_JCR_INDEXING_QUEUE_UUID">
+      <column name="JCR_UUID"/>
+    </createIndex>
+  </changeSet>
+
 </databaseChangeLog>
