@@ -271,7 +271,7 @@ public class BloomFilter<E> implements Serializable {
      *
      * @param element is an element to register in the Bloom filter.
      */
-    public void add(E element) {
+    public synchronized void add(E element) {
        long hash;
        String valString = element.toString();
        for (int x = 0; x < k; x++) {

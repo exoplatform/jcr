@@ -27,8 +27,10 @@ import org.exoplatform.services.jcr.access.AccessControlList;
 import org.exoplatform.services.jcr.config.WorkspaceEntry;
 import org.exoplatform.services.jcr.dataflow.ItemStateChangesLog;
 import org.exoplatform.services.jcr.dataflow.persistent.MandatoryItemsPersistenceListener;
+import org.exoplatform.services.jcr.dataflow.persistent.PersistedNodeData;
 import org.exoplatform.services.jcr.dataflow.persistent.WorkspaceStorageCache;
 import org.exoplatform.services.jcr.dataflow.persistent.WorkspaceStorageCacheListener;
+import org.exoplatform.services.jcr.datamodel.InternalQName;
 import org.exoplatform.services.jcr.datamodel.ItemData;
 import org.exoplatform.services.jcr.datamodel.ItemType;
 import org.exoplatform.services.jcr.datamodel.NodeData;
@@ -68,6 +70,7 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -701,13 +704,15 @@ public class CacheableWorkspaceDataManager extends WorkspacePersistentDataManage
             }
          }
 
+         NodeData sharedParent = getSharedParent(nodeData);
+         NodeData parent = getParentToReadWith(nodeData, sharedParent);
          boolean hasNext =
-             CacheableWorkspaceDataManager.super.getChildNodesDataByPage(nodeData, fromOrderNum, offset, pageSize,
+             CacheableWorkspaceDataManager.super.getChildNodesDataByPage(parent, fromOrderNum, offset, pageSize,
                                                                          childs);
 
-         if (cache.isEnabled())
+         if (cache.isEnabled() && parent == sharedParent)
          {
-            cache.addChildNodesByPage(nodeData, childs, fromOrderNum);
+            cache.addChildNodesByPage(parent, childs, fromOrderNum);
          }
 
          return hasNext;
@@ -1330,10 +1335,12 @@ public class CacheableWorkspaceDataManager extends WorkspacePersistentDataManage
             }
          }
 
-         childNodes = CacheableWorkspaceDataManager.super.getChildNodesData(nodeData);
-         if (cache.isEnabled())
+         NodeData sharedParent = getSharedParent(nodeData);
+         NodeData parent = getParentToReadWith(nodeData, sharedParent);
+         childNodes = CacheableWorkspaceDataManager.super.getChildNodesData(parent);
+         if (cache.isEnabled() && parent == sharedParent)
          {
-            cache.addChildNodes(nodeData, childNodes);
+            cache.addChildNodes(parent, childNodes);
          }
 
          return childNodes;
@@ -1469,14 +1476,15 @@ public class CacheableWorkspaceDataManager extends WorkspacePersistentDataManage
             // execute all patterns and put result in cache
             if (!uncachedPatterns.isEmpty())
             {
+               NodeData sharedParent = getSharedParent(parentData);
+               NodeData parent = getParentToReadWith(parentData, sharedParent);
                List<NodeData> persistedItemList =
-                   CacheableWorkspaceDataManager.super.getChildNodesData(parentData,
+                   CacheableWorkspaceDataManager.super.getChildNodesData(parent,
                                                                          new ArrayList<QPathEntryFilter>(uncachedPatterns));
 
                if (persistedItemList.size() > 0)
                {
-                  NodeData parent = (NodeData)getItemData(parentData.getIdentifier());
-                  if (parent != null)
+                  if (sharedParent != null)
                   {
                      // filter nodes list for each exact name
                      patternIterator = uncachedPatterns.iterator();
@@ -1485,7 +1493,7 @@ public class CacheableWorkspaceDataManager extends WorkspacePersistentDataManage
                         QPathEntryFilter pattern = patternIterator.next();
                         @SuppressWarnings("unchecked")
                         List<NodeData> persistedNodeData = (List<NodeData>)pattern.accept(persistedItemList);
-                        if (pattern.isExactName())
+                        if (parent == sharedParent && pattern.isExactName())
                         {
                            if (persistedNodeData.isEmpty())
                            {
@@ -1496,7 +1504,7 @@ public class CacheableWorkspaceDataManager extends WorkspacePersistentDataManage
                               cache.put(persistedNodeData.get(0));
                            }
                         }
-                        else
+                        else if (parent == sharedParent)
                         {
                            cache.addChildNodes(parent, pattern, persistedNodeData);
                         }
@@ -1857,26 +1865,7 @@ public class CacheableWorkspaceDataManager extends WorkspacePersistentDataManage
    protected ItemData getPersistedItemData(NodeData parentData, QPathEntry name, ItemType itemType)
       throws RepositoryException
    {
-      ItemData data = super.getItemData(parentData, name, itemType);
-      if (cache.isEnabled())
-      {
-         if (data == null)
-         {
-            if (itemType == ItemType.NODE || itemType == ItemType.UNKNOWN)
-            {
-               cache.put(new NullNodeData(parentData, name));
-            }
-            else
-            {
-               cache.put(new NullPropertyData(parentData, name));
-            }
-         }
-         else
-         {
-            cache.put(data);
-         }
-      }
-      return data;
+      return getPersistedItemData(parentData, name, itemType, true);
    }
 
    /**
@@ -1897,12 +1886,18 @@ public class CacheableWorkspaceDataManager extends WorkspacePersistentDataManage
    protected ItemData getPersistedItemData(NodeData parentData, QPathEntry name, ItemType itemType,
       boolean createNullItemData) throws RepositoryException
    {
-      ItemData data = super.getItemData(parentData, name, itemType);
+      // a property has no ACL to compute from its parent
+      NodeData sharedParent = itemType == ItemType.PROPERTY ? parentData : getSharedParent(parentData);
+      NodeData parent = getParentToReadWith(parentData, sharedParent);
+      ItemData data = super.getItemData(parent, name, itemType);
       if (cache.isEnabled())
       {
          if (data != null)
          {
-            cache.put(data);
+            if (parent == sharedParent)
+            {
+               cache.put(data);
+            }
          }
          else if (createNullItemData)
          {
@@ -1917,6 +1912,44 @@ public class CacheableWorkspaceDataManager extends WorkspacePersistentDataManage
          }
       }
       return data;
+   }
+
+   /**
+    * Gives the parent of the items to read from the storage as the workspace shares it, from the cache, else from the
+    * storage: the ACL of a node that inherits it is computed from the parent it is read with, and is cached for every
+    * session.
+    *
+    * @param parentData the parent as the caller holds it
+    * @return the shared parent, null when the workspace does not have it, the given one when nothing is cached
+    * @throws RepositoryException if the parent cannot be read
+    */
+   private NodeData getSharedParent(NodeData parentData) throws RepositoryException
+   {
+      return cache.isEnabled() ? (NodeData)getItemData(parentData.getIdentifier()) : parentData;
+   }
+
+   /**
+    * Gives the parent to read items from the storage with: the shared one, unless the caller holds this parent at
+    * another path, as after a move it has not saved. The items then have the path the caller gives them and the ACL of
+    * the shared parent. The items are cached only when this method gives the shared parent itself.
+    *
+    * @param parentData the parent as the caller holds it
+    * @param sharedParent the parent {@link #getSharedParent(NodeData)} gives
+    * @return the parent to read with, the given one when the workspace does not have it
+    */
+   private static NodeData getParentToReadWith(NodeData parentData, NodeData sharedParent)
+   {
+      if (sharedParent == null)
+      {
+         return parentData;
+      }
+      if (Objects.equals(sharedParent.getQPath(), parentData.getQPath()))
+      {
+         return sharedParent;
+      }
+      return new PersistedNodeData(parentData.getIdentifier(), parentData.getQPath(), parentData.getParentIdentifier(),
+         parentData.getPersistedVersion(), parentData.getOrderNumber(), parentData.getPrimaryTypeName(),
+         parentData.getMixinTypeNames(), sharedParent.getACL());
    }
 
    /**
@@ -2614,19 +2647,19 @@ public class CacheableWorkspaceDataManager extends WorkspacePersistentDataManage
    {
       if (data instanceof NodeData)
       {
+         // the ACL of a cached node is complete, only its mixin types tell the part it does not inherit
          NodeData node = (NodeData)data;
-         AccessControlList acl = node.getACL();
-         if (acl == null)
+         InternalQName[] mixins = node.getMixinTypeNames();
+         for (int i = 0; mixins != null && i < mixins.length; i++)
          {
-            return;
-         }
-         if (acl.hasOwner() && filterOwner != null)
-         {
-            filterOwner.add(node.getIdentifier());
-         }
-         if (acl.hasPermissions() && filterPermissions != null)
-         {
-            filterPermissions.add(node.getIdentifier());
+            if (Constants.EXO_OWNEABLE.equals(mixins[i]) && filterOwner != null)
+            {
+               filterOwner.add(node.getIdentifier());
+            }
+            else if (Constants.EXO_PRIVILEGEABLE.equals(mixins[i]) && filterPermissions != null)
+            {
+               filterPermissions.add(node.getIdentifier());
+            }
          }
       }
    }

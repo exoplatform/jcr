@@ -117,7 +117,7 @@ public class TestCacheableWorkspaceDataManager
    {
       if (step.compareAndSet(0, 1))
       {
-         nodeData = new PersistedNodeData("getItemData", new QPath(new QPathEntry[]{}), null, 0, 1, null, null, null);
+         nodeData = new PersistedNodeData("getItemData", null, null, 0, 1, null, null, null);
       }
       assertEquals(0, con.getItemDataByNodeDataNQPathEntryCalls.get());
       startSignal.await();
@@ -691,7 +691,9 @@ public class TestCacheableWorkspaceDataManager
 
       public ItemData get(String parentIdentifier, QPathEntry name, ItemType itemType)
       {
-         if (itemData != null && itemType.isSuitableFor(itemData))
+         // the parent, read by its identifier, is not one of its own children
+         if (itemData != null && itemType.isSuitableFor(itemData)
+            && !parentIdentifier.equals(itemData.getIdentifier()))
          {
             return itemData;
          }
@@ -917,7 +919,7 @@ public class TestCacheableWorkspaceDataManager
          getItemDataByNodeDataNQPathEntryCalls.incrementAndGet();
          if (itemType != ItemType.PROPERTY)
          {
-            return new PersistedNodeData("getItemData", null, null, 0, 1, null, null, null);
+            return new PersistedNodeData("getItemDataByName", null, null, 0, 1, null, null, null);
          }
 
          return null;
