@@ -192,13 +192,13 @@ class ISPNLockUpgrade
          long claimWithoutRowSince = 0;
          boolean waiting = false;
          boolean upgraded = false;
-         try (Connection connection = lockDataSource.getConnection())
+         try (Connection connection = connect(lockDataSource))
          {
             refuseALookupThatMisleadsInfinispan(connection, lockTable);
          }
          while (true)
          {
-            try (Connection connection = lockDataSource.getConnection())
+            try (Connection connection = connect(lockDataSource))
             {
                // A claim is awaited first: a node that lost the race to the claim reads it here
                if (!tableExists(connection, claimTable))
@@ -544,7 +544,7 @@ class ISPNLockUpgrade
          {
             // A node that lost the claim right before this drop has released every batch: the node that took the claim
             // over meanwhile reads the claim table gone and stops, so the drop needs no condition on the claim
-            try (Connection connection = lockDataSource.getConnection();
+            try (Connection connection = connect(lockDataSource);
                  Statement statement = connection.createStatement())
             {
                statement.executeUpdate("DROP TABLE " + claimTable);
@@ -570,7 +570,7 @@ class ISPNLockUpgrade
     */
    private Set<String> getNodesLockedInTheNewStore() throws SQLException
    {
-      try (Connection connection = lockDataSource.getConnection())
+      try (Connection connection = connect(lockDataSource))
       {
          if (!tableExists(connection, tables.getTableName("L")))
          {
@@ -649,10 +649,18 @@ class ISPNLockUpgrade
     */
    private boolean holdsClaim(String claimTable) throws SQLException
    {
-      try (Connection connection = lockDataSource.getConnection())
+      try (Connection connection = connect(lockDataSource))
       {
          return beat(connection, claimTable, heartbeat);
       }
+   }
+
+   /**
+    * A connection of the data source in autocommit: the upgrade commits nothing itself.
+    */
+   private static Connection connect(DataSource dataSource) throws SQLException
+   {
+      return ISPNLockTableHandler.inAutoCommit(dataSource.getConnection());
    }
 
    /**
@@ -663,7 +671,7 @@ class ISPNLockUpgrade
       boolean multiDatabase = DBInitializerHelper.getDatabaseType(workspace).isMultiDatabase();
       String containerName = workspace.getName();
       List<String> nodes = new ArrayList<>();
-      try (Connection connection = itemDataSource.getConnection();
+      try (Connection connection = connect(itemDataSource);
            PreparedStatement select = connection.prepareStatement("SELECT DISTINCT PARENT_ID FROM "
               + DBInitializerHelper.getItemTableName(workspace) + " WHERE I_CLASS = 2 AND (NAME = ? OR NAME = ?)"
               + (multiDatabase ? "" : " AND CONTAINER_NAME = ?")))
