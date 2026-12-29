@@ -29,6 +29,7 @@ import org.exoplatform.services.jcr.dataflow.PlainChangesLog;
 import org.exoplatform.services.jcr.dataflow.PlainChangesLogImpl;
 import org.exoplatform.services.jcr.dataflow.TransactionChangesLog;
 import org.exoplatform.services.jcr.dataflow.persistent.PersistedNodeData;
+import org.exoplatform.services.jcr.dataflow.persistent.PersistedPropertyData;
 import org.exoplatform.services.jcr.dataflow.persistent.WorkspaceStorageCache;
 import org.exoplatform.services.jcr.datamodel.InternalQName;
 import org.exoplatform.services.jcr.datamodel.ItemData;
@@ -37,11 +38,13 @@ import org.exoplatform.services.jcr.datamodel.NodeData;
 import org.exoplatform.services.jcr.datamodel.PropertyData;
 import org.exoplatform.services.jcr.datamodel.QPath;
 import org.exoplatform.services.jcr.datamodel.QPathEntry;
+import org.exoplatform.services.jcr.datamodel.ValueData;
 import org.exoplatform.services.jcr.impl.Constants;
 import org.exoplatform.services.jcr.impl.core.itemfilters.QPathEntryFilter;
 import org.exoplatform.services.jcr.impl.dataflow.persistent.ACLHolder;
 import org.exoplatform.services.jcr.impl.dataflow.persistent.CacheableWorkspaceDataManager;
 import org.exoplatform.services.jcr.impl.dataflow.persistent.ChangedSizeHandler;
+import org.exoplatform.services.jcr.impl.dataflow.persistent.SimplePersistedSize;
 import org.exoplatform.services.jcr.impl.dataflow.persistent.WorkspaceStorageCacheBaseCase;
 import org.exoplatform.services.jcr.impl.dataflow.persistent.infinispan.ISPNCacheWorkspaceStorageCache;
 import org.exoplatform.services.jcr.impl.storage.SystemDataContainerHolder;
@@ -63,6 +66,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import javax.jcr.InvalidItemStateException;
+import javax.jcr.PropertyType;
 import javax.jcr.RepositoryException;
 
 /**
@@ -212,6 +216,82 @@ public class TestISPNCacheWorkspaceStorageCache extends WorkspaceStorageCacheBas
    public void testChildsACLComputedThroughNodesOfEachChildsCacheWithChildsCountOnly() throws Exception
    {
       assertChildsACLComputedThroughNodesOfEachChildsCache(ChildsCache.COUNT);
+   }
+
+   /**
+    * A changes log removing exo:privilegeable from two nodes whose lists of children are not cached scans the cache
+    * once.
+    */
+   public void testRemovalFromTwoNodesScansTheCacheOnce() throws Exception
+   {
+      ScanCountingCache cache = new ScanCountingCache(workspaceEntry());
+      InternalQName[] none = new InternalQName[0];
+      String prefix = IdGenerator.generate();
+      AccessControlList parentAcl = new AccessControlList("parentOwner", aclEntries("parentEntry"));
+      AccessControlList ownAcl = new AccessControlList("parentOwner", aclEntries("ownEntry"));
+
+      String parentId = prefix + "removalParent";
+      NodeData parent =
+         new PersistedNodeData(parentId, QPath.makeChildPath(Constants.ROOT_PATH, new InternalQName(null, parentId)),
+            Constants.ROOT_UUID, 1, 0, Constants.NT_UNSTRUCTURED, none, parentAcl);
+      cache.put(parent);
+
+      PlainChangesLog chlog = new PlainChangesLogImpl();
+      List<String> childIds = new ArrayList<String>();
+      for (int i = 0; i < 2; i++)
+      {
+         String id = prefix + "removalNode" + i;
+         QPath path = QPath.makeChildPath(parent.getQPath(), new InternalQName(null, id));
+         cache.put(new PersistedNodeData(id, path, parentId, 1, i, Constants.NT_UNSTRUCTURED,
+            new InternalQName[]{Constants.EXO_PRIVILEGEABLE}, ownAcl));
+         String childId = id + "Child";
+         cache.put(new PersistedNodeData(childId, QPath.makeChildPath(path, new InternalQName(null, childId)), id, 1, 0,
+            Constants.NT_UNSTRUCTURED, none, ownAcl));
+         childIds.add(childId);
+         chlog.add(ItemState.createDeletedState(new PersistedPropertyData(id + "Permissions", QPath.makeChildPath(path,
+            Constants.EXO_PERMISSIONS), id, 1, PropertyType.STRING, true, new ArrayList<ValueData>(),
+            new SimplePersistedSize(0))));
+         chlog.add(new ItemState(new PersistedNodeData(id, path, parentId, 1, i, Constants.NT_UNSTRUCTURED, none,
+            ownAcl), ItemState.MIXIN_CHANGED, false, null));
+      }
+      cache.scans.set(0);
+      cache.onSaveItems(new TransactionChangesLog(chlog));
+
+      for (String childId : childIds)
+      {
+         assertEquals("ACL of " + childId, parentAcl.dump(), cachedAcl(cache, childId).dump());
+      }
+      assertEquals("Scans of the cache", 1, cache.scans.get());
+   }
+
+   /**
+    * A changes log adding a node, then giving it its own permission entries, does not scan the cache.
+    */
+   public void testNewNodeGettingItsOwnEntriesDoesNotScanTheCache() throws Exception
+   {
+      ScanCountingCache cache = new ScanCountingCache(workspaceEntry());
+      String prefix = IdGenerator.generate();
+      AccessControlList parentAcl = new AccessControlList("parentOwner", aclEntries("parentEntry"));
+      AccessControlList ownAcl = new AccessControlList("parentOwner", aclEntries("ownEntry"));
+
+      String parentId = prefix + "additionParent";
+      NodeData parent =
+         new PersistedNodeData(parentId, QPath.makeChildPath(Constants.ROOT_PATH, new InternalQName(null, parentId)),
+            Constants.ROOT_UUID, 1, 0, Constants.NT_UNSTRUCTURED, new InternalQName[0], parentAcl);
+      cache.put(parent);
+
+      String id = prefix + "addedNode";
+      QPath path = QPath.makeChildPath(parent.getQPath(), new InternalQName(null, id));
+      PlainChangesLog chlog = new PlainChangesLogImpl();
+      chlog.add(new ItemState(new PersistedNodeData(id, path, parentId, 1, 0, Constants.NT_UNSTRUCTURED,
+         new InternalQName[0], parentAcl), ItemState.ADDED, false, null));
+      chlog.add(new ItemState(new PersistedNodeData(id, path, parentId, 1, 0, Constants.NT_UNSTRUCTURED,
+         new InternalQName[]{Constants.EXO_PRIVILEGEABLE}, ownAcl), ItemState.MIXIN_CHANGED, false, null));
+      cache.scans.set(0);
+      cache.onSaveItems(new TransactionChangesLog(chlog));
+
+      assertEquals("ACL of the added node", ownAcl.dump(), cachedAcl(cache, id).dump());
+      assertEquals("Scans of the cache", 0, cache.scans.get());
    }
 
    /**

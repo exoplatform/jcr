@@ -75,10 +75,12 @@ import java.io.IOException;
 import java.io.ObjectInput;
 import java.io.ObjectOutput;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -546,6 +548,11 @@ public class ISPNCacheWorkspaceStorageCache implements WorkspaceStorageCache, Ba
       try
       {
          ItemState lastDelete = null;
+         // one reading of the cached nodes for the whole log, done when a first node needs it
+         CachedNodesByParent cachedNodes = new CachedNodesByParent(getOwnerId(), this::cachedEntries);
+
+         // the nodes a mixin change takes exo:owneable or exo:privilegeable from
+         Set<String> lostIds = new HashSet<String>();
 
          cache.beginTransaction();
          Set<String> idsToSkip = null;
@@ -607,7 +614,7 @@ public class ISPNCacheWorkspaceStorageCache implements WorkspaceStorageCache, Ba
                if (state.isPersisted())
                {
                   // update subtree ACLs
-                  updateMixin((NodeData)state.getData());
+                  updateMixin((NodeData)state.getData(), cachedNodes, lostIds);
                }
             }
 
@@ -616,6 +623,8 @@ public class ISPNCacheWorkspaceStorageCache implements WorkspaceStorageCache, Ba
                lastDelete = state;
             }
          }
+
+         recomputeRemovedACLs(states, lostIds, cachedNodes);
 
          cache.commitTransaction();
          rollback = false;
@@ -1318,19 +1327,31 @@ public class ISPNCacheWorkspaceStorageCache implements WorkspaceStorageCache, Ba
     * Update Node's mixin and ACL.
     *
     * @param node NodeData
+    * @param cachedNodes the cached nodes grouped by parent, shared by the whole changes log
+    * @param lostIds the identifiers of the nodes losing exo:owneable or exo:privilegeable, completed by this method
     */
-   protected void updateMixin(NodeData node)
+   protected void updateMixin(NodeData node, CachedNodesByParent cachedNodes, Set<String> lostIds)
    {
-      NodeData prevData = (NodeData)cache.put(new CacheId(getOwnerId(), node.getIdentifier()), node, true);
+      // what the changes applied so far leave, a mixin type added earlier in the log included
+      Object data = getAfterChanges(node.getIdentifier());
+      // what the cache holds before the log is applied
+      Object committedData = cache.put(new CacheId(getOwnerId(), node.getIdentifier()), node, true);
       // prevent update NullNodeData
-      if (!(prevData instanceof NullNodeData))
+      if (!(data instanceof NullNodeData))
       {
+         NodeData prevData = (NodeData)data;
          if (prevData != null)
          {
-            // do update ACL if needed
-            if (prevData.getACL() == null || !prevData.getACL().equals(node.getACL()))
+            if (hasMixin(prevData, Constants.EXO_OWNEABLE) && !hasMixin(node, Constants.EXO_OWNEABLE)
+               || hasMixin(prevData, Constants.EXO_PRIVILEGEABLE) && !hasMixin(node, Constants.EXO_PRIVILEGEABLE))
             {
-               updateChildsACL(node.getIdentifier(), node.getACL());
+               lostIds.add(node.getIdentifier());
+            }
+            // do update ACL if needed: when the cache held the node, unless both states already have this ACL
+            if (committedData instanceof NodeData && !(committedData instanceof NullNodeData)
+               && (!hasACL(prevData, node.getACL()) || !hasACL((NodeData)committedData, node.getACL())))
+            {
+               updateChildsACL(node.getIdentifier(), node.getACL(), cachedNodes);
             }
          }
          else if (LOG.isDebugEnabled())
@@ -1338,6 +1359,169 @@ public class ISPNCacheWorkspaceStorageCache implements WorkspaceStorageCache, Ba
             LOG.debug("Previous NodeData not found for mixin update " + node.getQPath().getAsString());
          }
       }
+   }
+
+   /**
+    * Recomputes the ACL of the nodes that lost exo:owneable or exo:privilegeable, and of the nodes of the log
+    * inheriting from them, from the ACL of their parent as the cache holds it once all the states are applied: the ACL
+    * the log carries for them was computed from the parent as the session saw it. They are evicted, with the cached
+    * nodes inheriting from them, when the cache holds no ACL for the parent.
+    *
+    * @param states the states of the changes log
+    * @param lostIds the identifiers of the nodes whose mixin change was seen to take one of these mixin types
+    * @param cachedNodes the cached nodes grouped by parent, shared by the whole changes log
+    */
+   private void recomputeRemovedACLs(List<ItemState> states, Set<String> lostIds, CachedNodesByParent cachedNodes)
+   {
+      // the deleted properties show the loss of a node the cache does not know
+      Set<String> removedOwnerIds = new HashSet<String>();
+      Set<String> removedPermissionsIds = new HashSet<String>();
+      for (ItemState state : states)
+      {
+         if (state.isDeleted() && !state.isNode())
+         {
+            if (Constants.EXO_OWNER.equals(state.getData().getQPath().getName()))
+            {
+               removedOwnerIds.add(state.getData().getParentIdentifier());
+            }
+            else if (Constants.EXO_PERMISSIONS.equals(state.getData().getQPath().getName()))
+            {
+               removedPermissionsIds.add(state.getData().getParentIdentifier());
+            }
+         }
+      }
+      if (lostIds.isEmpty() && removedOwnerIds.isEmpty() && removedPermissionsIds.isEmpty())
+      {
+         return;
+      }
+      // the last data the log gives to each node it does not delete
+      Map<String, NodeData> savedNodes = new LinkedHashMap<String, NodeData>();
+      for (ItemState state : states)
+      {
+         if (state.isNode())
+         {
+            if (state.isDeleted())
+            {
+               savedNodes.remove(state.getData().getIdentifier());
+            }
+            else
+            {
+               savedNodes.put(state.getData().getIdentifier(), (NodeData)state.getData());
+            }
+         }
+      }
+      List<NodeData> lostNodes = new ArrayList<NodeData>();
+      Set<String> lostNodeIds = new HashSet<String>();
+      for (NodeData node : savedNodes.values())
+      {
+         if (lostIds.contains(node.getIdentifier())
+            || removedOwnerIds.contains(node.getIdentifier()) && !hasMixin(node, Constants.EXO_OWNEABLE)
+            || removedPermissionsIds.contains(node.getIdentifier()) && !hasMixin(node, Constants.EXO_PRIVILEGEABLE))
+         {
+            lostNodes.add(node);
+            lostNodeIds.add(node.getIdentifier());
+         }
+      }
+      List<NodeData> nodes = new ArrayList<NodeData>(lostNodes);
+      for (NodeData node : savedNodes.values())
+      {
+         if (!lostNodeIds.contains(node.getIdentifier()) && inheritsACL(node)
+            && lostNodes.stream().anyMatch(lost -> node.getQPath().isDescendantOf(lost.getQPath())))
+         {
+            nodes.add(node);
+         }
+      }
+      // a parent before its children
+      Collections.sort(nodes, Comparator.comparingInt((NodeData node) -> node.getQPath().getEntries().length));
+      for (NodeData savedNode : nodes)
+      {
+         String id = savedNode.getIdentifier();
+         Object data = getAfterChanges(id);
+         // evicted with its parent
+         if (!(data instanceof NodeData) || data instanceof NullItemData)
+         {
+            continue;
+         }
+         NodeData node = (NodeData)data;
+         // the root node has no parent, the ACL it gets from it is the default one
+         Object parent = node.getParentIdentifier() == null ? null : getAfterChanges(node.getParentIdentifier());
+         if (node.getParentIdentifier() == null || parent instanceof NodeData && !(parent instanceof NullItemData))
+         {
+            AccessControlList acl =
+               inheritedACL(node, parent == null ? new AccessControlList() : ((NodeData)parent).getACL());
+            cache.put(new CacheId(getOwnerId(), id), withACL(node, acl));
+            updateChildsACL(id, acl, cachedNodes);
+         }
+         else
+         {
+            evictWithInheritingChildren(id, cachedNodes);
+         }
+      }
+   }
+
+   private void evictWithInheritingChildren(String id, CachedNodesByParent cachedNodes)
+   {
+      cache.remove(new CacheId(getOwnerId(), id));
+      for (NodeData child : caller.getCachedChildNodes(id, cachedNodes))
+      {
+         if (inheritsACL(child))
+         {
+            evictWithInheritingChildren(child.getIdentifier(), cachedNodes);
+         }
+      }
+   }
+
+   /**
+    * Gives the data of a node as the changes applied so far leave it.
+    *
+    * @param id the identifier of the node
+    * @return the data the changes give to the node, else the cached one, null when the changes remove it
+    */
+   private Object getAfterChanges(String id)
+   {
+      CacheId key = new CacheId(getOwnerId(), id);
+      Map<CacheKey, Object> changes = cache.getLastChanges();
+      return changes.containsKey(key) ? changes.get(key) : cache.get(key);
+   }
+
+   private static boolean hasACL(NodeData node, AccessControlList acl)
+   {
+      return node.getACL() != null && node.getACL().equals(acl);
+   }
+
+   private static boolean hasMixin(NodeData node, InternalQName mixin)
+   {
+      return Arrays.asList(node.getMixinTypeNames()).contains(mixin);
+   }
+
+   /**
+    * Whether a part of the ACL of the node, its owner or its permission entries, comes from its parent.
+    */
+   private static boolean inheritsACL(NodeData node)
+   {
+      return !hasMixin(node, Constants.EXO_OWNEABLE) || !hasMixin(node, Constants.EXO_PRIVILEGEABLE);
+   }
+
+   /**
+    * Gives the ACL of a node below a parent having the given ACL, the node keeping its owner if it is exo:owneable and
+    * its permission entries if it is exo:privilegeable. It is the given instance when the node has neither.
+    */
+   private static AccessControlList inheritedACL(NodeData node, AccessControlList parentAcl)
+   {
+      boolean owneable = hasMixin(node, Constants.EXO_OWNEABLE);
+      boolean privilegeable = hasMixin(node, Constants.EXO_PRIVILEGEABLE);
+      if (!owneable && !privilegeable)
+      {
+         return parentAcl;
+      }
+      return new AccessControlList(owneable ? node.getACL().getOwner() : parentAcl.getOwner(),
+         privilegeable ? node.getACL().getPermissionEntries() : parentAcl.getPermissionEntries());
+   }
+
+   private static NodeData withACL(NodeData node, AccessControlList acl)
+   {
+      return new PersistedNodeData(node.getIdentifier(), node.getQPath(), node.getParentIdentifier(),
+         node.getPersistedVersion(), node.getOrderNumber(), node.getPrimaryTypeName(), node.getMixinTypeNames(), acl);
    }
 
    /**
@@ -1435,10 +1619,11 @@ public class ISPNCacheWorkspaceStorageCache implements WorkspaceStorageCache, Ba
     *
     * @param parentId String - root node id of JCR subtree.
     * @param acl AccessControlList
+    * @param cachedNodes the cached nodes grouped by parent, shared by the whole changes log
     */
-   protected void updateChildsACL(String parentId, AccessControlList acl)
+   protected void updateChildsACL(String parentId, AccessControlList acl, CachedNodesByParent cachedNodes)
    {
-      caller.updateChildsACL(parentId, acl);
+      caller.updateChildsACL(parentId, acl, cachedNodes);
    }
 
    /**
@@ -1763,80 +1948,45 @@ public class ISPNCacheWorkspaceStorageCache implements WorkspaceStorageCache, Ba
       }
 
       /**
-       * Update child Nodes ACLs.
-       * <p>
-       * Whatever the shape of the subtree, the cache is scanned at most once for the whole update: the children of
-       * a node whose list of children is cached are given by that list, those of any other node by the cached nodes
-       * grouped by parent, read when a first node needs them.
-       *
-       * @param parentId String - root node id of JCR subtree.
-       * @param acl AccessControlList
-       */
-      protected void updateChildsACL(String parentId, AccessControlList acl)
-      {
-         updateChildsACL(parentId, acl, new CachedNodesByParent(getOwnerId(),
-            ISPNCacheWorkspaceStorageCache.this::cachedEntries));
-      }
-
-      /**
        * Update child Nodes ACLs of a subtree.
+       * <p>
+       * Whatever the shape of the subtree, the cache is scanned at most once for the whole changes log: the children
+       * of a node whose list of children is cached are given by that list, those of any other node by the cached nodes
+       * grouped by parent, read when a first node needs them. Each child is taken as the changes applied so far leave
+       * it: it is skipped when they remove it or move it away.
        *
        * @param parentId String - root node id of the subtree.
        * @param acl AccessControlList
-       * @param cachedNodes the cached nodes grouped by parent, shared by the whole update
+       * @param cachedNodes the cached nodes grouped by parent, shared by the whole changes log
        */
       private void updateChildsACL(String parentId, AccessControlList acl, CachedNodesByParent cachedNodes)
       {
-         loop : for (NodeData prevNode : getCachedChildNodes(parentId, cachedNodes))
+         Map<CacheKey, Object> changes = cache.getLastChanges();
+         for (NodeData cachedNode : getCachedChildNodes(parentId, cachedNodes))
          {
-            // is ACL changes on this node (i.e. ACL inheritance brokes)
-            boolean hasExoPrivilegeable = false;
-            boolean hasExoOwneable = false;
-            for (InternalQName mixin : prevNode.getMixinTypeNames())
+            CacheId childKey = new CacheId(getOwnerId(), cachedNode.getIdentifier());
+            Object data = changes.containsKey(childKey) ? changes.get(childKey) : cachedNode;
+            if (!(data instanceof NodeData) || data instanceof NullItemData
+               || !parentId.equals(((NodeData)data).getParentIdentifier()))
             {
-               if (mixin.equals(Constants.EXO_PRIVILEGEABLE))
-               {
-                  hasExoPrivilegeable = true;
-                  if (hasExoOwneable)
-                  {
-                     continue loop;
-                  }
-               }
-               else if (mixin.equals(Constants.EXO_OWNEABLE))
-               {
-                  hasExoOwneable = true;
-                  if (hasExoPrivilegeable)
-                  {
-                     continue loop;
-                  }
-               }
+               continue;
+            }
+            NodeData prevNode = (NodeData)data;
+            // is ACL changes on this node (i.e. ACL inheritance brokes)
+            if (!inheritsACL(prevNode))
+            {
+               continue;
             }
             // The ACL of this child is computed from the parent's one, never from a sibling's:
             // 'acl' is left untouched for the next children of the same parent
-            AccessControlList childAcl = acl;
-            AccessControlList newAcl = null;
-            if (hasExoOwneable)
+            AccessControlList childAcl = inheritedACL(prevNode, acl);
+            if (childAcl != acl && childAcl.equals(prevNode.getACL()))
             {
-               newAcl = new AccessControlList(prevNode.getACL().getOwner(), acl.getPermissionEntries());
-            }
-            else if (hasExoPrivilegeable)
-            {
-               newAcl = new AccessControlList(acl.getOwner(), prevNode.getACL().getPermissionEntries());
-            }
-            if (newAcl != null)
-            {
-               if (newAcl.equals(prevNode.getACL()))
-               {
-                  // No need to keep traversing the cache since the acl is the same
-                  continue loop;
-               }
-               childAcl = newAcl;
+               // No need to keep traversing the cache since the acl is the same
+               continue;
             }
             // recreate with new path for child Nodes only
-            PersistedNodeData newNode =
-               new PersistedNodeData(prevNode.getIdentifier(), prevNode.getQPath(), prevNode.getParentIdentifier(),
-                  prevNode.getPersistedVersion(), prevNode.getOrderNumber(), prevNode.getPrimaryTypeName(),
-                  prevNode.getMixinTypeNames(), childAcl);
+            NodeData newNode = withACL(prevNode, childAcl);
 
             // update this node
             cache.put(new CacheId(getOwnerId(), newNode.getIdentifier()), newNode);
