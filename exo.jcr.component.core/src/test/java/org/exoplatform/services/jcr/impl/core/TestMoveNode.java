@@ -251,7 +251,7 @@ public class TestMoveNode extends JcrImplBaseTest
 
    /**
     * The children of a node a session moves without an event for each of them have, before the save, their new path in
-    * this session and the saved one in the others, however this session reads them first.
+    * this session when it reads them from the storage, and the saved one in the others, for each kind of read.
     */
    public void testPathOfChildrenBeforeTheMoveIsSaved() throws Exception
    {

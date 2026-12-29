@@ -35,6 +35,7 @@ import org.exoplatform.services.jcr.impl.storage.SystemDataContainerHolder;
 import org.exoplatform.services.jcr.storage.WorkspaceStorageConnection;
 
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -207,7 +208,26 @@ public class TestCacheableWorksapceDataManagerBloomFilter extends JcrImplBaseTes
    }
 
    /**
-    * A filter fed by several threads at once, as the entries of the cache feed it, knows all their identifiers.
+    * The bits an identifier sets are the ones its digests give.
+    */
+   public void testBitsOfAnIdentifier() throws Exception
+   {
+      BloomFilter<String> filter = new BloomFilter<String>(0.01, 1000);
+      BitSet expected = new BitSet(filter.size());
+      for (int i = 0; i < 1000; i++)
+      {
+         filter.add("id" + i);
+         for (int x = 0; x < filter.getK(); x++)
+         {
+            expected.set((int)(BloomFilter.createHash("id" + i + x) % filter.size()));
+         }
+      }
+      assertEquals(expected, filter.getBitSet());
+   }
+
+   /**
+    * A filter fed by several threads at once, as the entries of the cache feed it, knows each identifier as soon as it
+    * is added, while the others are being added, and all of them at the end.
     */
    public void testIdentifiersAddedByConcurrentThreads() throws Exception
    {
@@ -227,6 +247,7 @@ public class TestCacheableWorksapceDataManagerBloomFilter extends JcrImplBaseTes
                for (int j = 0; j < identifiers; j++)
                {
                   filter.add(prefix + j);
+                  assertTrue("Identifier just added", filter.contains(prefix + j));
                }
                return null;
             }));
