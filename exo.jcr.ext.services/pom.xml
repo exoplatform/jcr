@@ -114,6 +114,9 @@
         <artifactId>maven-surefire-plugin</artifactId>
         <configuration>
           <argLine>@{argLine} @{surefire.argLine} -Djava.net.preferIPv4Stack=true</argLine>
+          <!-- One order on every machine: a class that starts the test container comes first, else
+            JCRIndexingServiceStartTest starts a root container and the next classes fail -->
+          <runOrder>alphabetical</runOrder>
         </configuration>
       </plugin>
       <plugin>
