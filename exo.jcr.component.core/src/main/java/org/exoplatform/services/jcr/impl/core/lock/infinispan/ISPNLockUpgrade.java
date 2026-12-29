@@ -470,7 +470,10 @@ class ISPNLockUpgrade
          select.setString(1, CLAIM_ID);
          try (ResultSet row = select.executeQuery())
          {
-            return row.next() ? row.getLong(1) : null;
+            if (row.next())
+            {
+               return row.getLong(1);
+            }
          }
       }
       catch (SQLException e)
@@ -481,6 +484,9 @@ class ISPNLockUpgrade
          }
          return GONE;
       }
+      // While another connection drops the claim table, HSQLDB can answer no row instead of an error: the table is
+      // looked up after the read, since a lookup made before it leaves the same race
+      return tableExists(connection, claimTable) ? null : GONE;
    }
 
    /**
