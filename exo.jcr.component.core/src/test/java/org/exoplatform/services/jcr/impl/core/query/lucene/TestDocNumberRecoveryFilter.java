@@ -52,18 +52,13 @@ public class TestDocNumberRecoveryFilter extends TestCase
       DocNumberRecoveryFilter filter = new DocNumberRecoveryFilter(searchIndex(rpcService, index));
 
       assertFalse("An index being built or copied holds a part of its documents", filter.accept());
+      verify(coordinatorIndex, org.mockito.Mockito.never()).numDocs();
 
       when(coordinator.isOnline()).thenReturn(true);
       assertTrue("Another count asks for another index", filter.accept());
 
-      AtomicBoolean online = new AtomicBoolean();
+      AtomicBoolean online = new AtomicBoolean(true);
       when(coordinator.isOnline()).thenAnswer(invocation -> online.get());
-      when(coordinatorIndex.numDocs()).thenAnswer(invocation -> {
-         online.set(true);
-         return 3;
-      });
-      assertFalse("An index switched on during the count", filter.accept());
-
       when(coordinatorIndex.numDocs()).thenAnswer(invocation -> {
          online.set(false);
          return 3;

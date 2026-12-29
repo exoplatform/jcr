@@ -74,12 +74,16 @@ public class DocNumberRecoveryFilter extends AbstractRecoveryFilter
                DocNumberRecoveryFilter.this.searchIndex.waitForResuming();
             }
             // Offline, the index is being built or copied, and empty it isn't built yet, the
-            // root node being always indexed: its number of documents isn't an answer. Read
-            // before the count too: an index switched on during it wasn't counted whole
-            boolean online = DocNumberRecoveryFilter.this.searchIndex.isOnline();
+            // root node being always indexed: its number of documents isn't an answer. An
+            // offline index isn't counted: the count would open a reader on its stale indexes
+            if (!DocNumberRecoveryFilter.this.searchIndex.isOnline())
+            {
+               return null;
+            }
             int docsNumber = DocNumberRecoveryFilter.this.searchIndex.getIndex().numDocs();
-            return online && DocNumberRecoveryFilter.this.searchIndex.isOnline() && docsNumber > 0
-               ? Integer.valueOf(docsNumber) : null;
+            // Read after the count too: an index switched off during it wasn't counted whole
+            return DocNumberRecoveryFilter.this.searchIndex.isOnline() && docsNumber > 0 ? Integer.valueOf(docsNumber)
+               : null;
          }
       });
 
