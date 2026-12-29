@@ -35,7 +35,6 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.jcr.RepositoryException;
 
@@ -137,11 +136,11 @@ public class TestIndexRecoveryForReplacement extends TestCase
 
    public void testAPieceThatNeverComesFailsTheCopyAfterThreeTimes() throws Exception
    {
-      AtomicInteger pieces = new AtomicInteger();
+      List<String> asked = new ArrayList<>();
       RPCService rpcService = coordinator(new HashMap<>());
       doAnswer(invocation -> {
-         pieces.incrementAndGet();
-         throw new RPCException("No answer");
+         asked.add(((RemoteCommand)invocation.getArgument(0)).getId().split("-")[1]);
+         throw new RPCException("No answer to " + asked.get(asked.size() - 1));
       }).when(rpcService).executeCommandOnCoordinator(any(), anyLong(), any(Serializable[].class));
 
       try
@@ -151,7 +150,9 @@ public class TestIndexRecoveryForReplacement extends TestCase
       }
       catch (RepositoryException e)
       {
-         assertEquals(3, pieces.get());
+         // The copy the coordinator packed is deleted, and its failure hides nothing
+         assertEquals(List.of("getAllIndexes", "getAllIndexes", "getAllIndexes", "cleanupIndexesAfterCopy"), asked);
+         assertEquals("No answer to getAllIndexes", e.getCause().getMessage());
       }
    }
 

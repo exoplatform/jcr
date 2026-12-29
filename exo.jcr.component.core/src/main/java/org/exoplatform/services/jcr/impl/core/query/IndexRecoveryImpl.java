@@ -561,6 +561,21 @@ public class IndexRecoveryImpl implements IndexRecovery, TopologyChangeListener
    }
 
    /**
+    * Asks the coordinator to delete a copy of its indexes that won't be read.
+    */
+   private void removeCopy(String fileName)
+   {
+      try
+      {
+         rpcService.executeCommandOnCoordinator(cleanupIndexesAfterCopy, QUESTION_TIMEOUT, fileName);
+      }
+      catch (RPCException | SecurityException e)
+      {
+         log.warn("The coordinator may keep the copy {} of its indexes", fileName, e);
+      }
+   }
+
+   /**
     * Allows to read data from remote machine.
     */
    class RemoteInputStream extends InputStream
@@ -581,7 +596,19 @@ public class IndexRecoveryImpl implements IndexRecovery, TopologyChangeListener
          if (this.allIndexData) {
            this.filePath = (String) rpcService.executeCommandOnCoordinator(prepareIndexesForCopy, true);
          }
-         readNext();
+         try
+         {
+            readNext();
+         }
+         catch (RPCException e)
+         {
+            // No stream is given to close, which would ask to delete the copy
+            if (allIndexData)
+            {
+               removeCopy(filePath);
+            }
+            throw e;
+         }
       }
 
       RemoteInputStream(String filePath) throws SecurityException, RPCException

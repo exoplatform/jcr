@@ -135,7 +135,11 @@ public class RPCServiceImplTest
          held.await();
          return "done by " + node;
       });
-      RemoteCommand command = node2.register("held", (node, args) -> node + ":" + Arrays.toString(args));
+      // Slower than the default limit of the nodes, quicker than the one of the call
+      RemoteCommand command = node2.register("held", (node, args) -> {
+         held.await(11, TimeUnit.SECONDS);
+         return node + ":" + Arrays.toString(args);
+      });
       startNodes();
       ExecutorService caller = Executors.newSingleThreadExecutor();
       try
@@ -145,7 +149,7 @@ public class RPCServiceImplTest
          node1.stop();
 
          // The asking node is now the coordinator
-         assertEquals("node2:[first, second]", reply.get(20, TimeUnit.SECONDS));
+         assertEquals("node2:[first, second]", reply.get(30, TimeUnit.SECONDS));
       }
       finally
       {

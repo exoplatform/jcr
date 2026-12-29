@@ -1593,10 +1593,6 @@ public class JCRIndexingServicePurgeTest extends BaseStandaloneTest {
     assertEquals(1, documentsAfterOpening(unread, service));
   }
 
-  /**
-   * @return what the recovery filter warns about, from the start of an index of
-   *         one document to the end of two passes over the queue
-   */
   public void testTheCountWarningOffersNoCopyWhereNoneIsMade() throws Exception {
     server(OTHER_NODE, daysAgo(1), daysAgo(1), false);
     documentCount = 999;
@@ -1607,6 +1603,10 @@ public class JCRIndexingServicePurgeTest extends BaseStandaloneTest {
     assertTrue(warnings.get(0), warnings.get(0).endsWith("to index the repository again"));
   }
 
+  /**
+   * @return what the recovery filter warns about, from the start of an index of
+   *         one document to the end of two passes over the queue
+   */
   private List<String> warningsAfterTwoPasses(JCRIndexingServiceImpl service) throws Exception {
     return warningsAfterTwoPasses(service, SearchIndex.INDEX_RECOVERY_MODE_FROM_COORDINATOR);
   }
