@@ -19,7 +19,6 @@
 package org.exoplatform.services.jcr.impl.core.lock.infinispan;
 
 import org.exoplatform.services.database.utils.DialectDetecter;
-import org.exoplatform.services.database.utils.JDBCUtils;
 import org.exoplatform.services.jcr.config.RepositoryConfigurationException;
 import org.exoplatform.services.jcr.config.WorkspaceEntry;
 import org.exoplatform.services.jcr.impl.checker.DummyRepair;
@@ -194,15 +193,14 @@ public class ISPNLockTableHandler extends AbstractLockTableHandler
    /**
     * Check store table existing
     */
-   protected boolean tableExists()
+   protected boolean tableExists() throws SQLException
    {
+      // Named first: the name takes a connection of its own
+      String tableName = getTableName();
       try (Connection connection = openConnection())
       {
-         return JDBCUtils.tableExists(getTableName(), connection);
-      }
-      catch (SQLException e)
-      {
-         return false;
+         // A lookup that fails throws: answered "absent", it would skip the forced removal of the locks
+         return ISPNLockUpgrade.tableExists(connection, tableName);
       }
    }
 
