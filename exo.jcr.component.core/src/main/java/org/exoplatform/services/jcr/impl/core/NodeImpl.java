@@ -1881,6 +1881,20 @@ public class NodeImpl extends ItemImpl implements ExtendedNode
          throw new LockException("Node " + getPath() + " is locked ");
       }
 
+      // The ACL of the node changes with these mixin types: the rights are needed on the node before the removal,
+      // checked here on its current ACL, and the save checks them as well on the ACL the node gets after the removal.
+      // set_property and remove only, not change_permission: they are what saving the removal requires
+      boolean aclMixin = removedName.equals(Constants.EXO_OWNEABLE) || removedName.equals(Constants.EXO_PRIVILEGEABLE);
+      if (aclMixin && !isNew())
+      {
+         if (!session.getAccessManager().hasPermission(getACL(),
+            PermissionType.SET_PROPERTY + "," + PermissionType.REMOVE, session.getUserState().getIdentity()))
+         {
+            throw new AccessDeniedException("Access denied: remove mixin " + name + " operation " + getPath()
+               + " for: " + session.getUserID() + " item owner " + getACL().getOwner());
+         }
+      }
+
       session.getActionHandler().preRemoveMixin(this, name);
 
       PropertyData propData =
@@ -1904,6 +1918,12 @@ public class NodeImpl extends ItemImpl implements ExtendedNode
       if (ntmanager.isNodeType(Constants.MIX_LOCKABLE, removedName))
       {
          removeLockable();
+      }
+
+      // change ACL
+      if (aclMixin)
+      {
+         setACL(getACLForMixins(newMixin));
       }
 
       // Set mixin property and locally
@@ -3157,6 +3177,27 @@ public class NodeImpl extends ItemImpl implements ExtendedNode
             .getIdentifier(), mergeFailed.getPersistedVersion(), mergeFailed.getType(), mergeFailed
             .getParentIdentifier(), mergeFailed.isMultiValued(), mergeFailed.getValues()), true));
       }
+   }
+
+   /**
+    * Gives the ACL this node has in this session once its mixin types are the given ones: the owner is the one of the
+    * node if it is exo:owneable and the permission entries are the ones of the node if it is exo:privilegeable, the
+    * missing one being the one of the parent node as the session sees it now. The stored parent can differ from it when
+    * the node is saved, so the Infinispan workspace cache recomputes the ACL of a node losing one of these mixin types
+    * from the parent it holds; other workspace caches keep it as given.
+    *
+    * @param mixins the mixin types the node is going to have
+    * @return the new ACL of the node
+    * @throws RepositoryException if the parent node cannot be read
+    */
+   private AccessControlList getACLForMixins(List<InternalQName> mixins) throws RepositoryException
+   {
+      AccessControlList acl = nodeData().getACL();
+      // the root node has no parent, the ACL it gets from it is the default one
+      AccessControlList parentAcl =
+         nodeData().getParentIdentifier() == null ? new AccessControlList() : parentData().getACL();
+      return new AccessControlList(mixins.contains(Constants.EXO_OWNEABLE) ? acl.getOwner() : parentAcl.getOwner(),
+         mixins.contains(Constants.EXO_PRIVILEGEABLE) ? acl.getPermissionEntries() : parentAcl.getPermissionEntries());
    }
 
    private void setACL(AccessControlList acl) throws RepositoryException
