@@ -3546,11 +3546,6 @@ public class MultiIndex implements IndexerIoModeListener, IndexUpdateMonitorList
                //invoking offline index
                invokeOfflineIndex();
                staleIndexes.clear();
-               // A reader opened while the index was off spans the stale indexes only
-               synchronized (updateMonitor)
-               {
-                  releaseMultiReader();
-               }
                if(initMerger)
                {
                   initMerger();
@@ -3560,6 +3555,11 @@ public class MultiIndex implements IndexerIoModeListener, IndexUpdateMonitorList
             {
                online.set(true);
                staleIndexes.clear();
+            }
+            // A reader opened while the index was off spans the stale indexes only
+            synchronized (updateMonitor)
+            {
+               releaseMultiReader();
             }
          }
          // switching to OFFLINE

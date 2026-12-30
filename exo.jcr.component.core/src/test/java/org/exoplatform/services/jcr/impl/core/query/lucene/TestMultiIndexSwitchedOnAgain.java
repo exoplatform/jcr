@@ -64,4 +64,32 @@ public class TestMultiIndexSwitchedOnAgain extends TestCase
          DirectoryHelper.removeDirectory(folder);
       }
    }
+
+   public void testAReadOnlyIndexSwitchedOnAgainIsReadWhole() throws Exception
+   {
+      File folder = Files.createTempDirectory("count").toFile();
+      try
+      {
+         try (RealIndexFixture writer = new RealIndexFixture(folder, IndexerIoMode.READ_WRITE, 10))
+         {
+            for (int i = 1; i <= 5; i++)
+            {
+               writer.add("document" + i);
+            }
+         }
+         // the same folder, read as a server sharing the index reads it
+         try (RealIndexFixture fixture = new RealIndexFixture(folder, IndexerIoMode.READ_ONLY, 10))
+         {
+            fixture.index.setOnline(false, false);
+            assertEquals("A reader opened meanwhile holds no document", 0, fixture.index.numDocs());
+            fixture.index.setOnline(true, false);
+
+            assertEquals(5, fixture.index.numDocs());
+         }
+      }
+      finally
+      {
+         DirectoryHelper.removeDirectory(folder);
+      }
+   }
 }
