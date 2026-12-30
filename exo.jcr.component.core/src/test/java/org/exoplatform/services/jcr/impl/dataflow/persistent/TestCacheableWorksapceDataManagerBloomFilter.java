@@ -35,9 +35,14 @@ import org.exoplatform.services.jcr.impl.storage.SystemDataContainerHolder;
 import org.exoplatform.services.jcr.storage.WorkspaceStorageConnection;
 
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 import javax.jcr.RepositoryException;
 
@@ -200,6 +205,72 @@ public class TestCacheableWorksapceDataManagerBloomFilter extends JcrImplBaseTes
       mgr.getItemData("1");
       assertEquals(2, dataContainer.getTotalCalls());
       dataContainer.clear();
+   }
+
+   /**
+    * The bits an identifier sets are the ones its digests give.
+    */
+   public void testBitsOfAnIdentifier() throws Exception
+   {
+      BloomFilter<String> filter = new BloomFilter<String>(0.01, 1000);
+      BitSet expected = new BitSet(filter.size());
+      for (int i = 0; i < 1000; i++)
+      {
+         filter.add("id" + i);
+         for (int x = 0; x < filter.getK(); x++)
+         {
+            expected.set((int)(BloomFilter.createHash("id" + i + x) % filter.size()));
+         }
+      }
+      assertEquals(expected, filter.getBitSet());
+   }
+
+   /**
+    * A filter fed by several threads at once, as the entries of the cache feed it, knows each identifier as soon as it
+    * is added, while the others are being added, and all of them at the end.
+    */
+   public void testIdentifiersAddedByConcurrentThreads() throws Exception
+   {
+      final int threads = 8;
+      final int identifiers = 20000;
+      final BloomFilter<String> filter = new BloomFilter<String>(0.01, threads * identifiers);
+      final CountDownLatch start = new CountDownLatch(1);
+      ExecutorService executor = Executors.newFixedThreadPool(threads);
+      try
+      {
+         List<Future<?>> feeds = new ArrayList<Future<?>>();
+         for (int i = 0; i < threads; i++)
+         {
+            final String prefix = i + "-";
+            feeds.add(executor.submit(() -> {
+               start.await();
+               for (int j = 0; j < identifiers; j++)
+               {
+                  filter.add(prefix + j);
+                  assertTrue("Identifier just added", filter.contains(prefix + j));
+               }
+               return null;
+            }));
+         }
+         start.countDown();
+         for (Future<?> feed : feeds)
+         {
+            feed.get();
+         }
+      }
+      finally
+      {
+         executor.shutdownNow();
+      }
+      int unknown = 0;
+      for (int i = 0; i < threads * identifiers; i++)
+      {
+         if (!filter.contains(i % threads + "-" + i / threads))
+         {
+            unknown++;
+         }
+      }
+      assertEquals("Identifiers the filter does not know", 0, unknown);
    }
 
    class MyWorkspaceDataContainer extends TestWorkspaceDataContainer

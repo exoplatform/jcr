@@ -21,18 +21,25 @@ package org.exoplatform.services.jcr.impl.access;
 import org.exoplatform.services.jcr.BaseStandaloneTest;
 import org.exoplatform.services.jcr.access.PermissionType;
 import org.exoplatform.services.jcr.config.RepositoryConfigurationException;
+import org.exoplatform.services.jcr.config.RepositoryEntry;
+import org.exoplatform.services.jcr.config.WorkspaceInitializerEntry;
 import org.exoplatform.services.jcr.core.CredentialsImpl;
 import org.exoplatform.services.jcr.core.ExtendedNode;
 import org.exoplatform.services.jcr.core.ManageableRepository;
 import org.exoplatform.services.jcr.core.WorkspaceContainerFacade;
 import org.exoplatform.services.jcr.dataflow.persistent.WorkspaceStorageCache;
 import org.exoplatform.services.jcr.datamodel.NodeData;
+import org.exoplatform.services.jcr.impl.Constants;
 import org.exoplatform.services.jcr.impl.backup.Backupable;
 import org.exoplatform.services.jcr.impl.core.NodeImpl;
 import org.exoplatform.services.jcr.impl.core.RepositoryImpl;
+import org.exoplatform.services.jcr.impl.core.ScratchWorkspaceInitializer;
 import org.exoplatform.services.jcr.impl.core.SessionImpl;
+import org.exoplatform.services.jcr.impl.core.WorkspaceInitializer;
 import org.exoplatform.services.jcr.impl.core.version.VersionHistoryImpl;
 import org.exoplatform.services.jcr.impl.core.version.VersionImpl;
+import org.exoplatform.services.jcr.impl.storage.jdbc.JDBCDataContainerConfig.DatabaseStructureType;
+import org.exoplatform.services.jcr.util.TesterConfigurationHelper;
 import org.exoplatform.services.organization.OrganizationService;
 import org.exoplatform.services.organization.User;
 import org.exoplatform.services.security.IdentityConstants;
@@ -1335,5 +1342,43 @@ public class TestPermissions extends BaseStandaloneTest
       }
       s.logout();
       os.getUserHandler().removeUser(identity, false);
+   }
+
+   /**
+    * The permissions stored with the version storage of a repository apply from its creation on, not the ones of its
+    * root node.
+    */
+   public void testVersionStorageOfANewRepository() throws Exception
+   {
+      TesterConfigurationHelper helper = TesterConfigurationHelper.getInstance();
+      RepositoryEntry entry = helper.createRepositoryEntry(DatabaseStructureType.SINGLE, null, null, true);
+      WorkspaceInitializerEntry initializer = new WorkspaceInitializerEntry();
+      initializer.setType(ScratchWorkspaceInitializer.class.getName());
+      initializer.putParameterValue(WorkspaceInitializer.ROOT_NODETYPE_PARAMETER, "nt:unstructured");
+      initializer.putParameterValue(WorkspaceInitializer.ROOT_PERMISSIONS_PARAMETER,
+         "*:/platform/administrators read;*:/platform/administrators add_node;"
+            + "*:/platform/administrators set_property;*:/platform/administrators remove");
+      entry.getWorkspaceEntries().get(0).setInitializer(initializer);
+      ManageableRepository repository = helper.createRepository(container, entry);
+      try
+      {
+         SessionImpl session =
+            (SessionImpl)repository.login(new CredentialsImpl("mary", "exo".toCharArray()), entry
+               .getSystemWorkspaceName());
+         try
+         {
+            NodeImpl versionStorage = (NodeImpl)session.getNodeByIdentifier(Constants.VERSIONSTORAGE_UUID);
+            assertTrue(versionStorage.getACL().getPermissions(IdentityConstants.ANY).contains(PermissionType.READ));
+            assertTrue(versionStorage.isNodeType(Constants.EXO_PRIVILEGEABLE));
+         }
+         finally
+         {
+            session.logout();
+         }
+      }
+      finally
+      {
+         helper.removeRepository(container, entry.getName());
+      }
    }
 }

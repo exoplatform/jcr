@@ -22,20 +22,35 @@ import org.exoplatform.services.jcr.BaseStandaloneTest;
 import org.exoplatform.services.jcr.access.AccessControlEntry;
 import org.exoplatform.services.jcr.access.AccessControlList;
 import org.exoplatform.services.jcr.access.PermissionType;
+import org.exoplatform.services.jcr.config.WorkspaceEntry;
 import org.exoplatform.services.jcr.core.CredentialsImpl;
 import org.exoplatform.services.jcr.core.ExtendedNode;
 import org.exoplatform.services.jcr.core.ExtendedSession;
 import org.exoplatform.services.jcr.core.WorkspaceContainerFacade;
 import org.exoplatform.services.jcr.dataflow.persistent.WorkspaceStorageCache;
 import org.exoplatform.services.jcr.datamodel.ItemData;
+import org.exoplatform.services.jcr.datamodel.ItemType;
+import org.exoplatform.services.jcr.datamodel.NodeData;
+import org.exoplatform.services.jcr.datamodel.QPathEntry;
 import org.exoplatform.services.jcr.impl.backup.Backupable;
 import org.exoplatform.services.jcr.impl.core.NodeImpl;
 import org.exoplatform.services.jcr.impl.core.SessionImpl;
+import org.exoplatform.services.jcr.impl.core.itemfilters.PatternQPathEntry;
+import org.exoplatform.services.jcr.impl.core.itemfilters.PatternQPathEntryFilter;
+import org.exoplatform.services.jcr.impl.core.itemfilters.QPathEntryFilter;
+import org.exoplatform.services.jcr.impl.dataflow.persistent.CacheableWorkspaceDataManager;
+import org.exoplatform.services.jcr.impl.storage.SystemDataContainerHolder;
+import org.exoplatform.services.jcr.storage.WorkspaceDataContainer;
+import org.exoplatform.services.jcr.storage.WorkspaceStorageConnection;
 import org.exoplatform.services.security.IdentityConstants;
 import org.exoplatform.services.transaction.TransactionService;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.security.AccessControlException;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
@@ -1009,6 +1024,258 @@ public class TestAccessExoPrivilegeable extends BaseStandaloneTest
       session.save();
 
       assertCachedACLsAsStored(parentPath + "/node/child", parentPath + "/node/child/moved");
+   }
+
+   /**
+    * The children listed through a node object of a session have the ACL of the parent the workspace shares, whatever
+    * the session holds.
+    */
+   public void testACLOfListedChildrenComesFromTheSharedParent() throws Exception
+   {
+      assertACLsAfterUseOfAHeldNode("testACLOfListedChildrenComesFromTheSharedParent", held -> {
+         removeFromCache(((NodeImpl)held.getNode("child")).getInternalIdentifier());
+         assertEquals("Children", 1, count(held.getNodes()));
+      });
+   }
+
+   /**
+    * The same with the children listed by page.
+    */
+   public void testACLOfChildrenListedByPageComesFromTheSharedParent() throws Exception
+   {
+      assertACLsAfterUseOfAHeldNode("testACLOfChildrenListedByPageComesFromTheSharedParent", held -> {
+         removeFromCache(((NodeImpl)held.getNode("child")).getInternalIdentifier());
+         assertEquals("Children", 1, count(held.getNodesLazily(10)));
+      });
+   }
+
+   /**
+    * The same with the children listed by name pattern.
+    */
+   public void testACLOfChildrenListedByPatternComesFromTheSharedParent() throws Exception
+   {
+      assertACLsAfterUseOfAHeldNode("testACLOfChildrenListedByPatternComesFromTheSharedParent", held -> {
+         removeFromCache(((NodeImpl)held.getNode("child")).getInternalIdentifier());
+         assertEquals("Children", 1, count(held.getNodes("chil*")));
+      });
+   }
+
+   /**
+    * The same with a child read by its name.
+    */
+   public void testACLOfAChildReadByNameComesFromTheSharedParent() throws Exception
+   {
+      assertACLsAfterUseOfAHeldNode("testACLOfAChildReadByNameComesFromTheSharedParent", held -> {
+         String childId = ((NodeImpl)held.getNode("child")).getInternalIdentifier();
+         removeFromCache(childId);
+         held.getNode("child");
+         assertNotNull("The child is cached", workspaceCache().get(childId));
+      });
+   }
+
+   /**
+    * A node added below a node object of a session is cached with the ACL of the parent the workspace shares.
+    */
+   public void testACLOfAnAddedNodeComesFromTheSharedParent() throws Exception
+   {
+      String name = "testACLOfAnAddedNodeComesFromTheSharedParent";
+      assertACLsAfterUseOfAHeldNode(name, held -> {
+         String addedId = ((NodeImpl)held.addNode("added")).getInternalIdentifier();
+         held.getSession().save();
+         assertNotNull("The added node is cached", workspaceCache().get(addedId));
+      }, accessTestRoot.getPath() + "/" + name + "/node/added");
+   }
+
+   /**
+    * A mixin type added through a node object of a session keeps, for the node and its cached children, the ACL of the
+    * parent the workspace shares.
+    */
+   public void testACLOfANodeWithANewMixinComesFromTheSharedParent() throws Exception
+   {
+      assertACLsAfterUseOfAHeldNode("testACLOfANodeWithANewMixinComesFromTheSharedParent", held -> {
+         String childId = ((NodeImpl)held.getNode("child")).getInternalIdentifier();
+         held.addMixin("mix:referenceable");
+         held.getSession().save();
+         assertNotNull("The node is cached", workspaceCache().get(held.getInternalIdentifier()));
+         assertNotNull("Its child is cached", workspaceCache().get(childId));
+      });
+   }
+
+   /**
+    * A mixin type added through a node object of a session leaves to the node the permission entries of its own the
+    * workspace shares, and to the nodes inheriting from it.
+    */
+   public void testOwnEntriesAfterANewMixin() throws Exception
+   {
+      assertOwnEntriesAfterASaveOfAHeldNode("testOwnEntriesAfterANewMixin", false, this::addMixinAndSave);
+   }
+
+   /**
+    * The same with a node which has its own owner too, and inherits nothing.
+    */
+   public void testOwnEntriesOfAnOwneableNodeAfterANewMixin() throws Exception
+   {
+      assertOwnEntriesAfterASaveOfAHeldNode("testOwnEntriesOfAnOwneableNodeAfterANewMixin", true,
+         this::addMixinAndSave);
+   }
+
+   /**
+    * The same with a move of the node, saved after another change of its entries.
+    */
+   public void testOwnEntriesAfterAMove() throws Exception
+   {
+      assertOwnEntriesAfterASaveOfAHeldNode("testOwnEntriesAfterAMove", false, held -> {
+         String path = held.getPath();
+         held.getSession().move(path, path + "Moved");
+         addReaderInAnotherSession(path, "mary");
+         held.getSession().save();
+      });
+   }
+
+   /**
+    * With a parent the cache holds, a list of children or a child read by name is one read of the storage. The parent
+    * is read from the storage, once, when the cache does not hold it.
+    */
+   public void testStorageReadsOfChildren() throws Exception
+   {
+      createPlainNodeWithChild("testStorageReadsOfChildren");
+      NodeImpl node = (NodeImpl)session.getItem(accessTestRoot.getPath() + "/testStorageReadsOfChildren/node");
+      String childId = ((NodeImpl)node.getNode("child")).getInternalIdentifier();
+      NodeData nodeData = (NodeData)workspaceCache().get(node.getInternalIdentifier());
+      QPathEntry childName = new QPathEntry("", "child", 1);
+      List<QPathEntryFilter> pattern =
+         Collections.singletonList(new PatternQPathEntryFilter(new PatternQPathEntry("", "chil*", -1)));
+
+      List<String> reads = new ArrayList<String>();
+      WorkspaceContainerFacade wsc = repository.getWorkspaceContainer("ws");
+      WorkspaceDataContainer storage =
+         recordReads(WorkspaceDataContainer.class,
+            (WorkspaceDataContainer)wsc.getComponent(WorkspaceDataContainer.class), reads);
+      CacheableWorkspaceDataManager manager =
+         new CacheableWorkspaceDataManager((WorkspaceEntry)wsc.getComponent(WorkspaceEntry.class), storage,
+            workspaceCache(), new SystemDataContainerHolder(storage));
+
+      List<NodeData> page = new ArrayList<NodeData>();
+      manager.getChildNodesDataByPage(nodeData, 0, 0, 10, page);
+      assertEquals("Children by page", 1, page.size());
+      assertEquals("Reads by page", Arrays.asList("getChildNodesDataByPage"), reads);
+      reads.clear();
+      assertEquals("Children by pattern", 1, manager.getChildNodesData(nodeData, pattern).size());
+      assertEquals("Reads by pattern", Arrays.asList("getChildNodesData"), reads);
+      reads.clear();
+      removeFromCache(childId);
+      assertNotNull("Child by name", manager.getItemData(nodeData, childName, ItemType.NODE));
+      assertEquals("Reads by name", Arrays.asList("getItemData"), reads);
+      reads.clear();
+      assertEquals("Children", 1, manager.getChildNodesData(nodeData).size());
+      assertEquals("Reads of the children", Arrays.asList("getChildNodesData"), reads);
+      reads.clear();
+      assertEquals("Children", 1, manager.getChildNodesData(nodeData).size());
+      assertEquals("Reads of the cached children", Collections.emptyList(), reads);
+
+      removeFromCache(childId);
+      removeFromCache(nodeData.getIdentifier());
+      assertEquals("Children", 1, manager.getChildNodesData(nodeData).size());
+      assertEquals("Reads without the parent", Arrays.asList("getItemData by identifier", "getChildNodesData"), reads);
+   }
+
+   private interface UseOfANode
+   {
+      void run(NodeImpl held) throws Exception;
+   }
+
+   /**
+    * Has a session hold a node that inherits its ACL, changes the ACL of the parent of this node in another session,
+    * then checks that the use of the held node leaves in the cache the ACLs of the storage.
+    *
+    * @param otherPaths the paths to check with the ones of the node and of its child
+    */
+   private void assertACLsAfterUseOfAHeldNode(String name, UseOfANode use, String... otherPaths) throws Exception
+   {
+      List<String> paths = new ArrayList<String>(Arrays.asList(createPlainNodeWithChild(name)));
+      Session other = repository.login(credentials, "ws");
+      try
+      {
+         NodeImpl held = (NodeImpl)other.getItem(paths.get(0));
+         addReaderInAnotherSession(held.getParent().getPath(), "bob");
+         use.run(held);
+      }
+      finally
+      {
+         other.logout();
+      }
+      paths.addAll(Arrays.asList(otherPaths));
+      assertCachedACLsAsStored(paths.toArray(new String[0]));
+   }
+
+   private void addMixinAndSave(NodeImpl held) throws Exception
+   {
+      held.addMixin("mix:referenceable");
+      held.getSession().save();
+   }
+
+   /**
+    * Has a session hold a node that has its own permission entries, changes these entries in another session, then
+    * checks that the save of the held node leaves in the cache the ACLs of the storage.
+    */
+   private void assertOwnEntriesAfterASaveOfAHeldNode(String name, boolean owneable, UseOfANode save) throws Exception
+   {
+      String path = createPlainNodeWithChild(name)[0];
+      NodeImpl own = (NodeImpl)session.getItem(path).getParent();
+      if (owneable)
+      {
+         own.addMixin("exo:owneable");
+         session.save();
+      }
+      String savedPath;
+      Session other = repository.login(credentials, "ws");
+      try
+      {
+         NodeImpl held = (NodeImpl)other.getItem(own.getPath());
+         addReaderInAnotherSession(own.getPath(), "bob");
+         save.run(held);
+         savedPath = held.getPath();
+      }
+      finally
+      {
+         other.logout();
+      }
+      assertNotNull("The node is cached", workspaceCache().get(own.getInternalIdentifier()));
+      assertCachedACLsAsStored(savedPath, savedPath + "/node", savedPath + "/node/child");
+   }
+
+   private static int count(NodeIterator nodes)
+   {
+      int count = 0;
+      for (; nodes.hasNext(); nodes.nextNode())
+      {
+         count++;
+      }
+      return count;
+   }
+
+   /**
+    * Gives a storage container, or a connection of it, which keeps the names of the reads its connections send.
+    */
+   @SuppressWarnings("unchecked")
+   private static <T> T recordReads(Class<T> type, T target, List<String> reads)
+   {
+      return (T)Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type}, (proxy, method, args) -> {
+         if (type == WorkspaceStorageConnection.class && method.getName().startsWith("get") && args != null)
+         {
+            reads.add(method.getName() + (args[0] instanceof String ? " by identifier" : ""));
+         }
+         try
+         {
+            Object result = method.invoke(target, args);
+            return result instanceof WorkspaceStorageConnection
+               ? recordReads(WorkspaceStorageConnection.class, (WorkspaceStorageConnection)result, reads) : result;
+         }
+         catch (InvocationTargetException e)
+         {
+            throw e.getCause();
+         }
+      });
    }
 
    /**

@@ -21,9 +21,13 @@ package org.exoplatform.services.jcr.impl.core;
 import org.exoplatform.services.jcr.JcrImplBaseTest;
 import org.exoplatform.services.jcr.config.SimpleParameterEntry;
 import org.exoplatform.services.jcr.config.WorkspaceEntry;
+import org.exoplatform.services.jcr.core.ExtendedNode;
+import org.exoplatform.services.jcr.core.ExtendedSession;
 import org.exoplatform.services.jcr.core.ManageableRepository;
+import org.exoplatform.services.jcr.dataflow.persistent.WorkspaceStorageCache;
 import org.exoplatform.services.jcr.datamodel.InternalQName;
 import org.exoplatform.services.jcr.datamodel.QPath;
+import org.exoplatform.services.jcr.impl.backup.Backupable;
 import org.exoplatform.services.jcr.impl.storage.jdbc.JDBCDataContainerConfig.DatabaseStructureType;
 import org.exoplatform.services.jcr.storage.WorkspaceDataContainer;
 import org.exoplatform.services.jcr.util.TesterConfigurationHelper;
@@ -47,6 +51,7 @@ import javax.jcr.NodeIterator;
 import javax.jcr.PathNotFoundException;
 import javax.jcr.Property;
 import javax.jcr.RepositoryException;
+import javax.jcr.Session;
 import javax.jcr.lock.LockException;
 import javax.jcr.nodetype.ConstraintViolationException;
 import javax.jcr.query.InvalidQueryException;
@@ -241,6 +246,46 @@ public class TestMoveNode extends JcrImplBaseTest
       catch (PathNotFoundException e)
       {
          // ok
+      }
+   }
+
+   /**
+    * The children of a node a session moves without an event for each of them have, before the save, their new path in
+    * this session when it reads them from the storage, and the saved one in the others, for each kind of read.
+    */
+   public void testPathOfChildrenBeforeTheMoveIsSaved() throws Exception
+   {
+      root.addNode("node1").addNode("node2");
+      root.addNode("node3");
+      session.save();
+      assertPathOfChildBeforeTheMoveIsSaved("list", moved -> moved.getNodes().nextNode());
+      assertPathOfChildBeforeTheMoveIsSaved("page", moved -> moved.getNodesLazily(10).nextNode());
+      assertPathOfChildBeforeTheMoveIsSaved("pattern", moved -> moved.getNodes("nod*").nextNode());
+      assertPathOfChildBeforeTheMoveIsSaved("name", moved -> moved.getNode("node2"));
+   }
+
+   private interface ChildRead
+   {
+      Node read(ExtendedNode moved) throws RepositoryException;
+   }
+
+   private void assertPathOfChildBeforeTheMoveIsSaved(String name, ChildRead childRead) throws Exception
+   {
+      ((Backupable)repository.getWorkspaceContainer("ws").getComponent(WorkspaceStorageCache.class)).clean();
+      Session mover = repository.login(credentials, "ws");
+      Session other = repository.login(credentials, "ws");
+      try
+      {
+         ((ExtendedSession)mover).move("/node1", "/node3/node4", false);
+         assertEquals("Path in the session that moves, " + name, "/node3/node4/node2",
+            childRead.read((ExtendedNode)mover.getItem("/node3/node4")).getPath());
+         assertEquals("Path in another session, " + name, "/node1/node2",
+            childRead.read((ExtendedNode)other.getItem("/node1")).getPath());
+      }
+      finally
+      {
+         mover.logout();
+         other.logout();
       }
    }
 
