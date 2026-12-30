@@ -147,6 +147,21 @@
     </init-params>
   </component>
 
+  <!-- The settings store, where the indexing queue keeps what it knows of each server -->
+  <component>
+    <type>org.exoplatform.settings.jpa.dao.SettingContextDAO</type>
+  </component>
+  <component>
+    <type>org.exoplatform.settings.jpa.dao.SettingScopeDAO</type>
+  </component>
+  <component>
+    <type>org.exoplatform.settings.jpa.dao.SettingsDAO</type>
+  </component>
+  <component>
+    <key>org.exoplatform.commons.api.settings.SettingService</key>
+    <type>org.exoplatform.services.jcr.ext.index.persistent.StandaloneSettingService</type>
+  </component>
+
   <component>
     <key>org.exoplatform.commons.api.persistence.DataInitializer</key>
     <type>org.exoplatform.commons.persistence.impl.LiquibaseDataInitializer</type>

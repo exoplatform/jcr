@@ -16,16 +16,29 @@
  */
 package org.exoplatform.services.jcr.ext.index.persistent.filter;
 
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.util.function.BooleanSupplier;
 
 import junit.framework.TestCase;
 
+import org.mockito.InOrder;
+import org.mockito.MockedStatic;
+
+import org.exoplatform.container.ExoContainerContext;
+import org.exoplatform.services.jcr.config.QueryHandlerEntry;
+import org.exoplatform.services.jcr.ext.index.persistent.api.JCRIndexingService;
 import org.exoplatform.services.jcr.impl.core.query.IndexRecovery;
 import org.exoplatform.services.jcr.impl.core.query.QueryHandler;
 import org.exoplatform.services.jcr.impl.core.query.QueryHandlerContext;
+import org.exoplatform.services.jcr.impl.core.query.SearchManager;
 import org.exoplatform.services.jcr.impl.core.query.lucene.SearchIndex;
 
 public class PersistentIndexChangesFilterTest extends TestCase {
@@ -65,6 +78,56 @@ public class PersistentIndexChangesFilterTest extends TestCase {
     when(handler.getContext()).thenReturn(mock(QueryHandlerContext.class));
 
     assertFalse(PersistentIndexChangesFilter.preparingACopy(handler).getAsBoolean());
+  }
+
+  public void testAnIndexBehindThePurgeIsRemovedBeforeTheIndexesAreOpened() throws Exception {
+    QueryHandler parentHandler = queryHandler(false);
+    QueryHandler handler = queryHandler(false);
+    JCRIndexingService service = mock(JCRIndexingService.class);
+
+    filter(service, handler, parentHandler);
+
+    InOrder order = inOrder(service, parentHandler, handler);
+    order.verify(service).init(eq(handler), any(QueryHandlerEntry.class));
+    order.verify(service).replaceIndexBehindThePurge(parentHandler);
+    order.verify(service).replaceIndexBehindThePurge(handler);
+    order.verify(parentHandler).init();
+    order.verify(handler).init();
+  }
+
+  public void testAnIndexAlreadyOpenIsNotChecked() throws Exception {
+    // The system workspace's index, opened by the first workspace
+    QueryHandler parentHandler = queryHandler(true);
+    QueryHandler handler = queryHandler(false);
+    JCRIndexingService service = mock(JCRIndexingService.class);
+
+    filter(service, handler, parentHandler);
+
+    verify(service, never()).replaceIndexBehindThePurge(parentHandler);
+    verify(service).replaceIndexBehindThePurge(handler);
+  }
+
+  private static void filter(JCRIndexingService service, QueryHandler handler, QueryHandler parentHandler) throws Exception {
+    SearchManager searchManager = mock(SearchManager.class);
+    when(searchManager.getWsId()).thenReturn("repository_workspace");
+    try (MockedStatic<ExoContainerContext> context = mockStatic(ExoContainerContext.class)) {
+      context.when(() -> ExoContainerContext.getService(JCRIndexingService.class)).thenReturn(service);
+      new PersistentIndexChangesFilter(searchManager,
+                                       mock(SearchManager.class),
+                                       mock(QueryHandlerEntry.class),
+                                       null,
+                                       null,
+                                       handler,
+                                       parentHandler,
+                                       null);
+    }
+  }
+
+  private static QueryHandler queryHandler(boolean open) {
+    QueryHandler handler = mock(QueryHandler.class);
+    when(handler.getContext()).thenReturn(mock(QueryHandlerContext.class));
+    when(handler.isInitialized()).thenReturn(open);
+    return handler;
   }
 
   private static SearchIndex handler(String strategy) {

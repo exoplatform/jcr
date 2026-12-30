@@ -1,1 +1,2 @@
 org.exoplatform.services.jcr.ext.index.persistent.entity.JCRIndexQueueEntity
+org.exoplatform.services.jcr.ext.index.persistent.entity.JCRIndexPurgeEntity

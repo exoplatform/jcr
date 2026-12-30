@@ -81,4 +81,28 @@ public interface JCRIndexingService {
     // Nothing to mark without a queue
   }
 
+  /**
+   * Called before a workspace's index is opened at startup. An index that lacks
+   * operations purged from the queue is replaced by a copy of the coordinator's,
+   * made beside it, when the coordinator's lacks none; it is kept otherwise, and
+   * the missing period is logged. Unless the index's configuration names its
+   * recovery filters, the handler gets one which never replaces an index at its
+   * opening: the engine would otherwise replace one whose document count differs
+   * from the coordinator's.
+   *
+   * @param handler the index's query handler
+   */
+  default void replaceIndexBehindThePurge(QueryHandler handler) {
+    // Nothing is purged without a queue
+  }
+
+  /**
+   * @param task run once by the queue's job, outside the service's lock, once a
+   *          complete pass over the queue which starts after this call is done;
+   *          dropped when the server stops
+   */
+  default void runAfterTheNextCompletePass(Runnable task) {
+    // No queue to wait for
+  }
+
 }

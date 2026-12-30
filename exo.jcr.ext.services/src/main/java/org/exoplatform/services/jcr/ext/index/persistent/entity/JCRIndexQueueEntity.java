@@ -87,6 +87,22 @@ import jakarta.persistence.Table;
       + " ORDER BY idx.id DESC"
 )
 @NamedQuery(
+  name = "JCRIndexingQueue.findOperationsQueuedBefore",
+  query = "SELECT idx FROM JCRIndexingQueue idx"
+      + " WHERE idx.id > :afterId"
+      + " AND idx.id <= :upToId"
+      + " AND idx.modificationDate < :before"
+      + " ORDER BY idx.id ASC"
+)
+@NamedQuery(
+  name = "JCRIndexingQueue.findNodeNames",
+  query = "SELECT DISTINCT node FROM JCRIndexingQueue idx JOIN idx.nodes node"
+)
+@NamedQuery(
+  name = "JCRIndexingQueue.deleteOperationsByIds",
+  query = "Delete FROM JCRIndexingQueue idx WHERE idx.id IN (:ids)"
+)
+@NamedQuery(
   name = "JCRIndexingQueue.deleteAllIndexingOperationsSince",
   query = "Delete FROM JCRIndexingQueue idx WHERE idx.id < :id"
 )

@@ -385,7 +385,7 @@ public abstract class AbstractRPCService implements RPCService, Startable, Reque
          }
          if (LOG.isTraceEnabled())
             LOG.trace("The coordinator has changed, we will automatically retry with the new coordinator");                  
-         return executeCommandOnCoordinator(command, synchronous, timeout, args);
+         return executeCommandOnCoordinatorMain(command, synchronous, timeout, args);
       }
       else if (result instanceof RPCException)
       {

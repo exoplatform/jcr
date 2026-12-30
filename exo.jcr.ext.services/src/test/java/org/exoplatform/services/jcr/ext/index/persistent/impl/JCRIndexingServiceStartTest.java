@@ -123,7 +123,7 @@ public class JCRIndexingServiceStartTest extends TestCase {
     initTasks.get(0).execute(null, portalContainer);
 
     ArgumentCaptor<Runnable> scheduled = ArgumentCaptor.forClass(Runnable.class);
-    verify(executor, times(3)).scheduleAtFixedRate(scheduled.capture(), eq(0L), anyLong(), eq(TimeUnit.SECONDS));
+    verify(executor, times(4)).scheduleAtFixedRate(scheduled.capture(), eq(0L), anyLong(), eq(TimeUnit.SECONDS));
     // A throwable leaving a task would cancel its later runs: each scheduled task returns instead
     for (Runnable task : scheduled.getAllValues()) {
       task.run();
@@ -133,6 +133,48 @@ public class JCRIndexingServiceStartTest extends TestCase {
     clearInvocations(entityManagerService);
     scheduled.getAllValues().get(0).run();
     verify(entityManagerService).startRequest(any());
+  }
+
+  public void testThePurgeRunsHourlyAfterTheStartAndItsThreadEndsWithTheServer() {
+    ExoContainerContext containerContext = mock(ExoContainerContext.class);
+    PortalContainer portalContainer = mock(PortalContainer.class);
+    when(containerContext.getContainer()).thenReturn(portalContainer);
+    ScheduledExecutorService executor = mock(ScheduledExecutorService.class);
+    List<PortalContainerPostInitTask> initTasks = new ArrayList<>();
+    List<ScheduledExecutorService> purgeExecutors = new ArrayList<>();
+    JCRIndexingServiceImpl service = new JCRIndexingServiceImpl(containerContext,
+                                                                mock(EntityManagerService.class),
+                                                                mock(RepositoryService.class),
+                                                                mock(JCRIndexingQueueDAO.class),
+                                                                clusterNodeParams()) {
+      @Override
+      void addInitTask(PortalContainer container, PortalContainerPostInitTask task) {
+        initTasks.add(task);
+      }
+
+      @Override
+      void scheduleKeepingItsSchedule(ScheduledExecutorService ignored,
+                                      String name,
+                                      Runnable task,
+                                      long periodInSeconds) {
+        // The other tasks are not run
+      }
+
+      @Override
+      void scheduleHourly(ScheduledExecutorService purgeExecutor, String name, Runnable task) {
+        purgeExecutors.add(purgeExecutor);
+        super.scheduleHourly(executor, name, task);
+      }
+    };
+    service.start();
+
+    initTasks.get(0).execute(null, portalContainer);
+
+    verify(executor).scheduleAtFixedRate(any(Runnable.class), eq(1L), eq(1L), eq(TimeUnit.HOURS));
+    assertEquals(1, purgeExecutors.size());
+    assertFalse(purgeExecutors.get(0).isShutdown());
+    service.stop();
+    assertTrue(purgeExecutors.get(0).isShutdown());
   }
 
   public void testAnIndexingTaskKeepsItsScheduleAfterAnError() {

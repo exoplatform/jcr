@@ -75,4 +75,36 @@
     </createIndex>
   </changeSet>
 
+  <!-- How far the queue was purged: a server behind it copies another server's index -->
+  <changeSet author="jcr-index" id="1.0.0-exo-94636-01" dbms="hsqldb,mysql,postgresql">
+    <preConditions onFail="MARK_RAN">
+      <not>
+        <tableExists tableName="JCR_INDEXING_PURGE"/>
+      </not>
+    </preConditions>
+    <createTable tableName="JCR_INDEXING_PURGE">
+      <column name="ID" type="BIGINT">
+        <constraints nullable="false" primaryKey="true" primaryKeyName="PK_JCR_INDEXING_PURGE"/>
+      </column>
+      <column name="PURGED_UP_TO_ID" type="BIGINT">
+        <constraints nullable="false"/>
+      </column>
+      <column name="PURGED_UP_TO" type="TIMESTAMP(3)"/>
+    </createTable>
+    <modifySql dbms="mysql">
+      <append value=" ENGINE=INNODB CHARSET=UTF8 COLLATE utf8_general_ci"/>
+    </modifySql>
+  </changeSet>
+
+  <!-- Its only row. In its own changeset: the MySQL append would end the INSERT too -->
+  <changeSet author="jcr-index" id="1.0.0-exo-94636-02" dbms="hsqldb,mysql,postgresql">
+    <preConditions onFail="MARK_RAN">
+      <sqlCheck expectedResult="0">SELECT COUNT(*) FROM JCR_INDEXING_PURGE</sqlCheck>
+    </preConditions>
+    <insert tableName="JCR_INDEXING_PURGE">
+      <column name="ID" valueNumeric="1"/>
+      <column name="PURGED_UP_TO_ID" valueNumeric="0"/>
+    </insert>
+  </changeSet>
+
 </databaseChangeLog>

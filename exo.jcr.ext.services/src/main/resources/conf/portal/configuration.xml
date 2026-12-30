@@ -46,6 +46,23 @@
         to index nodes that has changes made by other Cluster nodes</description>
         <value>${exo.jcr.indexing.persistent.queue.periodicity.seconds:5}</value>
       </value-param>
+      <value-param>
+        <name>queue.retention.days</name>
+        <description>Days an operation stays in the indexing queue at least</description>
+        <value>${exo.jcr.indexing.persistent.queue.retention.days:7}</value>
+      </value-param>
+      <value-param>
+        <name>queue.purge.enabled</name>
+        <description>Whether the operations older than the retention, applied by
+        every server that reads the queue, are removed from it</description>
+        <value>${exo.jcr.indexing.persistent.queue.purge.enabled:true}</value>
+      </value-param>
+      <value-param>
+        <name>queue.absent.server.days</name>
+        <description>Days the purge waits for a server that does not come back.
+        At least the retention</description>
+        <value>${exo.jcr.indexing.persistent.queue.absent.server.days:30}</value>
+      </value-param>
     </init-params>
   </component>
 

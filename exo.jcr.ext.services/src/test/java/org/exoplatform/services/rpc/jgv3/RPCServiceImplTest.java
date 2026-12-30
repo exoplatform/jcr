@@ -27,6 +27,7 @@ import java.io.Serializable;
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -34,6 +35,9 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import javax.jcr.RepositoryException;
@@ -119,6 +123,39 @@ public class RPCServiceImplTest
       assertEquals(Set.of("node1:arg", "node2:arg"), replies);
       assertEquals(Set.of(List.of("node1", "arg"), List.of("node2", "arg")),
                    new HashSet<>(node1.executeCommandOnAllNodes(list, true, "arg")));
+   }
+
+   @Test
+   public void testTheCoordinatorAskedAgainAfterADepartureGetsTheSameCall() throws Exception
+   {
+      CountDownLatch received = new CountDownLatch(1);
+      CountDownLatch held = new CountDownLatch(1);
+      node1.register("held", (node, args) -> {
+         received.countDown();
+         held.await();
+         return "done by " + node;
+      });
+      // Slower than the default limit of the nodes, quicker than the one of the call
+      RemoteCommand command = node2.register("held", (node, args) -> {
+         held.await(11, TimeUnit.SECONDS);
+         return node + ":" + Arrays.toString(args);
+      });
+      startNodes();
+      ExecutorService caller = Executors.newSingleThreadExecutor();
+      try
+      {
+         Future<Object> reply = caller.submit(() -> node2.executeCommandOnCoordinator(command, 25000L, "first", "second"));
+         assertTrue("The coordinator has not received the command", received.await(10, TimeUnit.SECONDS));
+         node1.stop();
+
+         // The asking node is now the coordinator
+         assertEquals("node2:[first, second]", reply.get(30, TimeUnit.SECONDS));
+      }
+      finally
+      {
+         held.countDown();
+         caller.shutdownNow();
+      }
    }
 
    @Test
