@@ -73,6 +73,7 @@ import org.exoplatform.services.jcr.impl.core.query.ChangesFilterListsWrapper;
 import org.exoplatform.services.jcr.impl.core.query.IndexRecovery;
 import org.exoplatform.services.jcr.impl.core.query.QueryHandler;
 import org.exoplatform.services.jcr.impl.core.query.SearchManager;
+import org.exoplatform.services.jcr.impl.core.query.SystemSearchManager;
 import org.exoplatform.services.jcr.impl.core.query.lucene.ChangesHolder;
 import org.exoplatform.services.log.ExoLogger;
 import org.exoplatform.services.log.Log;
@@ -556,11 +557,12 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
    * {@inheritDoc} The index's marker names the cluster node whose queue marks
    * the index matches, an operation id up to which that node had applied every
    * operation, and the time it read that id: another node's marker came with a
-   * copy of that node's index. The operations of the workspace, parent changes
-   * included, then lose this node's marks and get them back only where the
+   * copy of that node's index. The operations the index holds, the workspace's
+   * own changes or, for a system index, the parent changes its system
+   * workspace queued, then lose this node's marks and get them back only where the
    * other node applied them, up to that id and queued well before that time:
    * the queue gives this node back everything else. An unreadable marker gives
-   * back every operation of the workspace, applied twice rather than lost. Each
+   * back every operation the index holds, applied twice rather than lost. Each
    * batch of marks is its own transaction; when the marks cannot be taken, the
    * copied marker is kept beside the index directory, where only this node's
    * next start reads it, and the index's own marker is left unreadable, so that
@@ -848,17 +850,13 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
         }
       }
 
-      ChangesHolder parentChanges = searchManager.getChanges(parentRemovedNodes, parentAddedNodes);
-      // The index may already hold a created node when its creation is applied,
-      // for example after the index was copied from another cluster node, or
-      // when a batch whose marks were not saved is applied again. As an update
-      // does, a creation removes its identifier before it adds the node, at the
-      // cost of one lookup in each persisted index of the workspace.
-      Set<String> identifiersToRemove = new HashSet<>(removedNodes);
-      identifiersToRemove.addAll(addedNodes);
-      ChangesHolder changes = searchManager.getChanges(identifiersToRemove, addedNodes);
-
-      searchManager.apply(parentChanges);
+      ChangesHolder changes = getChangesToApply(searchManager, removedNodes, addedNodes);
+      // A parent change is one of a node under /jcr:system, which the system
+      // index holds, not the workspace's own
+      if (!parentOpsByType.isEmpty()) {
+        SearchManager systemSearchManager = getSystemSearchManager();
+        systemSearchManager.apply(getChangesToApply(systemSearchManager, parentRemovedNodes, parentAddedNodes));
+      }
       searchManager.apply(changes);
 
       List<JCRIndexQueueEntity> operationsSucceeded = opByWorkspace.get(workspaceId);
@@ -1241,6 +1239,31 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
       throw new IllegalStateException("Can't find workspace container with name " + workspaceName);
     }
     return (SearchManager) workspaceContainer.getComponent(SearchManager.class);
+  }
+
+  /**
+   * @return the search manager of the system index, which every workspace of the
+   *         repository shares as the parent of its own
+   */
+  private SearchManager getSystemSearchManager() throws RepositoryException {
+    ManageableRepository repository = repositoryService.getCurrentRepository();
+    String systemWorkspaceName = repository.getConfiguration().getSystemWorkspaceName();
+    return (SearchManager) repository.getWorkspaceContainer(systemWorkspaceName).getComponent(SystemSearchManager.class);
+  }
+
+  /**
+   * The index may already hold a created node when its creation is applied, for
+   * example after the index was copied from another cluster node, or when a
+   * batch whose marks were not saved is applied again. As an update does, a
+   * creation removes its identifier before it adds the node, at the cost of one
+   * lookup in each persisted index of the search manager.
+   */
+  private static ChangesHolder getChangesToApply(SearchManager searchManager,
+                                                 Set<String> removedNodes,
+                                                 Set<String> addedNodes) {
+    Set<String> identifiersToRemove = new HashSet<>(removedNodes);
+    identifiersToRemove.addAll(addedNodes);
+    return searchManager.getChanges(identifiersToRemove, addedNodes);
   }
 
   private String getRepositoryName() {

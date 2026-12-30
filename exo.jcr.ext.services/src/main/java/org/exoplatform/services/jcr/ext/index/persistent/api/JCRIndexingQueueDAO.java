@@ -66,27 +66,32 @@ public interface JCRIndexingQueueDAO extends GenericDAO<JCRIndexQueueEntity, Lon
   Long findGreatestIdQueuedBefore(Calendar before);
 
   /**
-   * @param workspace the workspace of the operations
+   * @param workspace the workspace whose own changes are read, or a system
+   *          workspace followed by
+   *          {@link JCRIndexingService#SYSTEM_INDEX_SUFFIX} for the parent
+   *          changes it queued
    * @param clusterNodeName the cluster node that executed them
    * @param limit the maximum number of operations returned
-   * @return the operations of the workspace that the cluster node executed, in
-   *         id order
+   * @return these operations that the cluster node executed, in id order
    */
   List<JCRIndexQueueEntity> findOperationsOfWorkspaceExecutedByClusterNode(String workspace,
                                                                           String clusterNodeName,
                                                                           int limit);
 
   /**
-   * @param workspace the workspace of the operations
+   * @param workspace the workspace whose own changes are read, or a system
+   *          workspace followed by
+   *          {@link JCRIndexingService#SYSTEM_INDEX_SUFFIX} for the parent
+   *          changes it queued
    * @param otherClusterNodeName the cluster node that executed them
    * @param clusterNodeName the cluster node that did not execute them
    * @param lastExecutedId the greatest id returned
    * @param queuedBefore the operations queued from that time on are not
    *          returned
    * @param limit the maximum number of operations returned
-   * @return the operations of the workspace, up to the id and queued before
-   *         the time, that the other cluster node executed and the cluster
-   *         node did not, in id order
+   * @return these operations, up to the id and queued before the time, that
+   *         the other cluster node executed and the cluster node did not, in id
+   *         order
    */
   List<JCRIndexQueueEntity> findOperationsOfWorkspaceExecutedByAnotherClusterNode(String workspace,
                                                                                  String otherClusterNodeName,

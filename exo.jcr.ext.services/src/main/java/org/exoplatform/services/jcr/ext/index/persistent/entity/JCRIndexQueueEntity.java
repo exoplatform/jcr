@@ -57,6 +57,7 @@ import jakarta.persistence.Table;
   name = "JCRIndexingQueue.findOperationsOfWorkspaceExecutedByClusterNode",
   query = "SELECT idx FROM JCRIndexingQueue idx"
       + " WHERE idx.workspace = :workspace"
+      + " AND idx.parentChange = :parentChange"
       + " AND :clusterNodeName MEMBER OF idx.nodes"
       + " ORDER BY idx.id ASC"
 )
@@ -64,6 +65,7 @@ import jakarta.persistence.Table;
   name = "JCRIndexingQueue.findOperationsOfWorkspaceExecutedByAnotherClusterNodeUpToAnID",
   query = "SELECT idx FROM JCRIndexingQueue idx"
       + " WHERE idx.workspace = :workspace"
+      + " AND idx.parentChange = :parentChange"
       + " AND idx.id <= :lastExecutedId"
       + " AND idx.modificationDate < :queuedBefore"
       + " AND :otherClusterNodeName MEMBER OF idx.nodes"
