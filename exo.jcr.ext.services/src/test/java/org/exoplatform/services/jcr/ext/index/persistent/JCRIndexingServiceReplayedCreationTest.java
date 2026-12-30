@@ -22,7 +22,6 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.stream.Collectors;
 
 import javax.jcr.Node;
 import javax.jcr.NodeIterator;
@@ -150,7 +149,7 @@ public class JCRIndexingServiceReplayedCreationTest extends BaseStandaloneTest {
                                                           .filter(operation -> operation.getOperationType()
                                                               == JCRIndexingOperationType.CREATE
                                                               && identifiers.contains(operation.getJcrUUID()))
-                                                          .collect(Collectors.toList());
+                                                          .toList();
     assertEquals(identifiers.size(), creations.size());
     return creations;
   }
