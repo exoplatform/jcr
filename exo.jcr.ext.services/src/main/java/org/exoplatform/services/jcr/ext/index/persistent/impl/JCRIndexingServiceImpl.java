@@ -674,9 +674,9 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
     registerThisServer();
     if (this.localLastOperationFile == null || !this.localLastOperationFile.exists()) {
       try {
-        // Retrieve file from coordinator if it doesn't exist locally
-        // This means that the index folder is empty and we should copy indexes
-        // from coordinator AND update Queue status
+        // Retrieve file from coordinator if it doesn't exist locally and this
+        // server holds no index: its indexes are then copied from the
+        // coordinator, and the Queue status has to be updated
         String indexDirPath = config.getParameter(QueryHandlerParams.PARAM_INDEX_DIR).getValue();
         retrieveLastOperationIDFromCoordinator(handler, indexDirPath);
       } catch (Exception e) {
@@ -1651,6 +1651,15 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
       // index folder of workspace from coordinator. In fact, the file could be
       // already retrieved from coordinator by another workspace initialization
       this.localLastOperationFile = lastOperationFile;
+      return;
+    }
+
+    if (IndexReplacement.holdsAnIndexOfAWorkspace(indexDirFile.getParentFile())) {
+      // The coordinator's file says what the coordinator's indexes hold, not
+      // these ones: they can lack operations the coordinator applied, which the
+      // queue gives back while it holds them. A server which applied no
+      // operation yet has no file
+      LOG.debug("The indexes of this server have no status file: the operations it did not apply stay in the queue");
       return;
     }
 

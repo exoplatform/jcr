@@ -715,6 +715,31 @@ public class JCRIndexingServicePurgeTest extends BaseStandaloneTest {
     order.verify(dao).findAllOperationExecutedByClusterNode(any(), any(), anyLong(), anyInt(), anyInt());
   }
 
+  public void testAnIndexWithNoStatusFileGetsBackWhatItsServerDidNotApply() throws Exception {
+    // Added on the coordinator while this server, which had applied nothing yet, was stopped
+    JCRIndexQueueEntity missed = operation(System.currentTimeMillis(), OTHER_NODE, OTHER_NODE);
+    index("ws");
+
+    JCRIndexingServiceImpl service = startingBesideACoordinatorAt(missed.getId() + 1);
+
+    assertEquals(0, markedByThisNode());
+    assertFalse(new File(indexes, JCRIndexingServiceImpl.LAST_OPERATION_FILE_NAME).exists());
+    assertEquals(List.of(missed.getId()),
+                 inRequest(() -> service.findNextOperations(0, 10).stream().map(JCRIndexQueueEntity::getId).toList()));
+  }
+
+  public void testAServerWithNoIndexTakesTheStatusOfTheCoordinatorsCopy() throws Exception {
+    JCRIndexQueueEntity copied = operation(System.currentTimeMillis(), OTHER_NODE, OTHER_NODE);
+    // Its folder holds no index: the engine copies the coordinator's
+    Files.createDirectory(new File(indexes, "ws").toPath());
+
+    startingBesideACoordinatorAt(copied.getId() + 1);
+
+    assertEquals(1, markedByThisNode());
+    assertEquals((copied.getId() + 1) + ";" + OTHER_NODE,
+                 Files.readString(new File(indexes, JCRIndexingServiceImpl.LAST_OPERATION_FILE_NAME).toPath()));
+  }
+
   // The purge
 
   public void testThePurgeRemovesTheOldOperationsEveryServerApplied() throws Exception {
@@ -1650,7 +1675,27 @@ public class JCRIndexingServicePurgeTest extends BaseStandaloneTest {
     return service(params());
   }
 
+  /**
+   * @return a started service of this node, whose coordinator's status file
+   *         names the operation: the service marks those before it
+   */
+  private JCRIndexingServiceImpl startingBesideACoordinatorAt(long lastOperationId) throws Exception {
+    when(rpcService.isCoordinator()).thenReturn(false);
+    File system = new File(indexes, "system");
+    QueryHandler handler = handler(system);
+    byte[] status = (lastOperationId + ";" + OTHER_NODE).getBytes();
+    when(handler.getContext()
+                .getIndexRecovery()
+                .getIndexFile("../" + JCRIndexingServiceImpl.LAST_OPERATION_FILE_NAME)).thenReturn(new ByteArrayInputStream(status));
+    SimpleParameterEntry indexDirectory = new SimpleParameterEntry(QueryHandlerParams.PARAM_INDEX_DIR, system.getAbsolutePath());
+    return service(params(), handler, new QueryHandlerEntry(SearchIndex.class.getName(), new ArrayList<>(List.of(indexDirectory))));
+  }
+
   private JCRIndexingServiceImpl service(InitParams params) throws Exception {
+    return service(params, handler(new File(indexes, "system")), mock(QueryHandlerEntry.class));
+  }
+
+  private JCRIndexingServiceImpl service(InitParams params, QueryHandler handler, QueryHandlerEntry config) throws Exception {
     JCRIndexingServiceImpl indexingService = new JCRIndexingServiceImpl(null,
                                                                         entityManagerService,
                                                                         repositoryOfTheIndexes(),
@@ -1672,7 +1717,7 @@ public class JCRIndexingServicePurgeTest extends BaseStandaloneTest {
         return batchSize;
       }
     };
-    indexingService.init(handler(new File(indexes, "system")), mock(QueryHandlerEntry.class));
+    indexingService.init(handler, config);
     return indexingService;
   }
 

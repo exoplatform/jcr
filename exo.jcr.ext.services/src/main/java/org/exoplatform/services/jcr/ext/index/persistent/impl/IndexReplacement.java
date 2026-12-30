@@ -67,6 +67,15 @@ final class IndexReplacement {
   }
 
   /**
+   * @param indexes the folder the workspaces' index directories are in
+   * @return true when one of them holds an index
+   */
+  static boolean holdsAnIndexOfAWorkspace(File indexes) {
+    File[] directories = indexes.listFiles(File::isDirectory);
+    return directories != null && Arrays.stream(directories).anyMatch(IndexReplacement::holdsAnIndex);
+  }
+
+  /**
    * @throws IOException or RepositoryException when no complete copy took the
    *           index's place, which the index then keeps
    */
