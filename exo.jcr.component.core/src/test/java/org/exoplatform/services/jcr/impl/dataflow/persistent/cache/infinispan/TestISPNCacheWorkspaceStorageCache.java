@@ -295,6 +295,99 @@ public class TestISPNCacheWorkspaceStorageCache extends WorkspaceStorageCacheBas
    }
 
    /**
+    * An added node gets the ACL it inherits from its cached parent, whatever the changes log carries. It is not cached
+    * when the cache does not hold its parent, unless its whole ACL is its own.
+    */
+   public void testAddedNodesInheritTheACLOfTheCachedParent() throws Exception
+   {
+      WorkspaceStorageCache cache = getCacheImpl();
+      InternalQName[] none = new InternalQName[0];
+      InternalQName[] both = {Constants.EXO_OWNEABLE, Constants.EXO_PRIVILEGEABLE};
+      AccessControlList parentAcl = new AccessControlList("parentOwner", aclEntries("parentEntry"));
+      AccessControlList logAcl = new AccessControlList("logOwner", aclEntries("logEntry"));
+
+      String prefix = IdGenerator.generate();
+      PlainChangesLog chlog = new PlainChangesLogImpl();
+      for (String parentId : new String[]{prefix + "cachedParent", prefix + "unknownParent"})
+      {
+         NodeData parent =
+            new PersistedNodeData(parentId, QPath.makeChildPath(Constants.ROOT_PATH, new InternalQName(null, parentId)),
+               Constants.ROOT_UUID, 1, 0, Constants.NT_UNSTRUCTURED, both, parentAcl);
+         if (parentId.endsWith("cachedParent"))
+         {
+            cache.put(parent);
+         }
+         chlog.add(ItemState.createAddedState(new PersistedNodeData(parentId + "Inheriting", QPath.makeChildPath(
+            parent.getQPath(), new InternalQName(null, "inheriting")), parentId, 1, 0, Constants.NT_UNSTRUCTURED, none,
+            logAcl)));
+         chlog.add(ItemState.createAddedState(new PersistedNodeData(parentId + "Own", QPath.makeChildPath(
+            parent.getQPath(), new InternalQName(null, "own")), parentId, 1, 1, Constants.NT_UNSTRUCTURED, both,
+            logAcl)));
+      }
+      cache.onSaveItems(new TransactionChangesLog(chlog));
+
+      assertEquals("ACL inherited", parentAcl.dump(), cachedAcl(cache, prefix + "cachedParentInheriting").dump());
+      assertEquals("Own ACL", logAcl.dump(), cachedAcl(cache, prefix + "cachedParentOwn").dump());
+      assertNull("Node inheriting from an unknown parent", cache.get(prefix + "unknownParentInheriting"));
+      assertEquals("Own ACL below an unknown parent", logAcl.dump(), cachedAcl(cache, prefix + "unknownParentOwn")
+         .dump());
+   }
+
+   /**
+    * A saved node whose own entries the changes log does not change keeps the ones the cache holds. It is not cached
+    * when the cache does not hold them.
+    */
+   public void testSavedNodesKeepTheOwnEntriesOfTheCache() throws Exception
+   {
+      WorkspaceStorageCache cache = getCacheImpl();
+      InternalQName[] none = new InternalQName[0];
+      InternalQName[] privilegeable = {Constants.EXO_PRIVILEGEABLE};
+      AccessControlList parentAcl = new AccessControlList("parentOwner", aclEntries("parentEntry"));
+      AccessControlList cachedAcl = new AccessControlList("parentOwner", aclEntries("cachedEntry"));
+      AccessControlList logAcl = new AccessControlList("parentOwner", aclEntries("logEntry"));
+
+      String prefix = IdGenerator.generate();
+      String parentId = prefix + "ownParent";
+      QPath parentPath = QPath.makeChildPath(Constants.ROOT_PATH, new InternalQName(null, parentId));
+      cache.put(new PersistedNodeData(parentId, parentPath, Constants.ROOT_UUID, 1, 0, Constants.NT_UNSTRUCTURED, none,
+         parentAcl));
+      PlainChangesLog chlog = new PlainChangesLogImpl();
+      for (String id : new String[]{prefix + "privilegeable", prefix + "plain", prefix + "unknown"})
+      {
+         QPath path = QPath.makeChildPath(parentPath, new InternalQName(null, id));
+         if (!id.endsWith("unknown"))
+         {
+            boolean plain = id.endsWith("plain");
+            cache.put(new PersistedNodeData(id, path, parentId, 1, 0, Constants.NT_UNSTRUCTURED, plain ? none
+               : privilegeable, plain ? parentAcl : cachedAcl));
+         }
+         chlog.add(new ItemState(new PersistedNodeData(id, path, parentId, 1, 0, Constants.NT_UNSTRUCTURED,
+            privilegeable, logAcl), ItemState.MIXIN_CHANGED, false, null));
+      }
+      cache.onSaveItems(new TransactionChangesLog(chlog));
+
+      assertEquals("Own entries", cachedAcl.dump(), cachedAcl(cache, prefix + "privilegeable").dump());
+      assertNull("Node the cache holds without entries of its own", cache.get(prefix + "plain"));
+      assertNull("Node the cache does not hold", cache.get(prefix + "unknown"));
+   }
+
+   /**
+    * A changes log giving a node the owner and the permission entries it has.
+    */
+   private static PlainChangesLog ownACLChangesLog(NodeData node)
+   {
+      PlainChangesLog chlog = new PlainChangesLogImpl();
+      chlog.add(new ItemState(node, ItemState.MIXIN_CHANGED, false, null));
+      for (InternalQName name : new InternalQName[]{Constants.EXO_OWNER, Constants.EXO_PERMISSIONS})
+      {
+         chlog.add(ItemState.createAddedState(new PersistedPropertyData(node.getIdentifier() + name.getName(), QPath
+            .makeChildPath(node.getQPath(), name), node.getIdentifier(), 1, PropertyType.STRING, true,
+            new ArrayList<ValueData>(), new SimplePersistedSize(0))));
+      }
+      return chlog;
+   }
+
+   /**
     * What the cache holds of the children of a node: their list, their number only or nothing.
     */
    private static enum ChildsCache {
@@ -428,9 +521,8 @@ public class TestISPNCacheWorkspaceStorageCache extends WorkspaceStorageCacheBas
       // the ACL of the node changes
       NodeData changedParent =
          new PersistedNodeData(parent.getIdentifier(), parent.getQPath(), parent.getParentIdentifier(), 1, 0,
-            Constants.NT_UNSTRUCTURED, none, newAcl);
-      PlainChangesLog chlog = new PlainChangesLogImpl();
-      chlog.add(new ItemState(changedParent, ItemState.MIXIN_CHANGED, false, null));
+            Constants.NT_UNSTRUCTURED, both, newAcl);
+      PlainChangesLog chlog = ownACLChangesLog(changedParent);
       cache.scans.set(0);
       cache.onSaveItems(new TransactionChangesLog(chlog));
 
@@ -519,9 +611,9 @@ public class TestISPNCacheWorkspaceStorageCache extends WorkspaceStorageCacheBas
       // the ACL of the node changes
       NodeData changedRoot =
          new PersistedNodeData(root.getIdentifier(), root.getQPath(), root.getParentIdentifier(), 1, 0,
-            Constants.NT_UNSTRUCTURED, none, afterAcl);
-      PlainChangesLog chlog = new PlainChangesLogImpl();
-      chlog.add(new ItemState(changedRoot, ItemState.MIXIN_CHANGED, false, null));
+            Constants.NT_UNSTRUCTURED, new InternalQName[]{Constants.EXO_OWNEABLE, Constants.EXO_PRIVILEGEABLE},
+            afterAcl);
+      PlainChangesLog chlog = ownACLChangesLog(changedRoot);
       cache.scans.set(0);
       cache.onSaveItems(new TransactionChangesLog(chlog));
 

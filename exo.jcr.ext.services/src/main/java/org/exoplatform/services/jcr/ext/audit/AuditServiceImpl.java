@@ -416,8 +416,8 @@ public class AuditServiceImpl implements AuditService, Startable
       TransientNodeData ahNode =
          new TransientNodeData(QPath.makeChildPath(storage.getQPath(), aiName), IdGenerator.generate(), -1,
             AuditService.EXO_AUDITHISTORY,
-            new InternalQName[]{Constants.MIX_REFERENCEABLE, Constants.EXO_PRIVILEGEABLE}, 0, storage.getIdentifier(),
-            exoAuditHistoryAccessControlList);
+            new InternalQName[]{Constants.MIX_REFERENCEABLE, Constants.EXO_OWNEABLE, Constants.EXO_PRIVILEGEABLE}, 0,
+            storage.getIdentifier(), exoAuditHistoryAccessControlList);
 
       // jcr:primaryType
       TransientPropertyData aPrType =
@@ -430,10 +430,16 @@ public class AuditServiceImpl implements AuditService, Startable
       // jcr:mixinTypes
       List<ValueData> mixValues = new ArrayList<ValueData>();
       mixValues.add(new TransientValueData(Constants.MIX_REFERENCEABLE));
+      mixValues.add(new TransientValueData(Constants.EXO_OWNEABLE));
       mixValues.add(new TransientValueData(Constants.EXO_PRIVILEGEABLE));
 
       TransientPropertyData ahMixinTypes =
          TransientPropertyData.createPropertyData(ahNode, Constants.JCR_MIXINTYPES, PropertyType.NAME, true, mixValues);
+
+      // EXO_OWNER
+      TransientPropertyData exoAuditOwner =
+         TransientPropertyData.createPropertyData(ahNode, Constants.EXO_OWNER, PropertyType.STRING, false,
+            new TransientValueData(ahNode.getACL().getOwner()));
 
       // EXO_PERMISSIONS
       List<ValueData> permsValues = new ArrayList<ValueData>();
@@ -469,6 +475,9 @@ public class AuditServiceImpl implements AuditService, Startable
 
       session.getTransientNodesManager().update(
          new ItemState(ahMixinTypes, ItemState.ADDED, true, ((ItemImpl)node).getInternalPath()), true);
+
+      session.getTransientNodesManager().update(
+         new ItemState(exoAuditOwner, ItemState.ADDED, true, ((ItemImpl)node).getInternalPath()), true);
 
       session.getTransientNodesManager().update(
          new ItemState(exoAuditPerms, ItemState.ADDED, true, ((ItemImpl)node).getInternalPath()), true);

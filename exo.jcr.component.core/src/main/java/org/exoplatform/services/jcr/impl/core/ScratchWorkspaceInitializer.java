@@ -317,7 +317,7 @@ public class ScratchWorkspaceInitializer implements WorkspaceInitializer
 
       TransientNodeData versionStorageNodeData =
          TransientNodeData.createNodeData(jcrSystem, Constants.JCR_VERSIONSTORAGE, Constants.EXO_VERSIONSTORAGE,
-            Constants.VERSIONSTORAGE_UUID, acl);
+            new InternalQName[]{Constants.EXO_PRIVILEGEABLE}, Constants.VERSIONSTORAGE_UUID, acl);
 
       TransientPropertyData vsPrimaryType =
          TransientPropertyData.createPropertyData(versionStorageNodeData, Constants.JCR_PRIMARYTYPE, PropertyType.NAME,

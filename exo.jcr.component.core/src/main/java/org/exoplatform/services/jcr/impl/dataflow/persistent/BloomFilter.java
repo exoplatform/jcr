@@ -24,6 +24,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.BitSet;
 import java.util.Collection;
+import java.util.concurrent.atomic.AtomicLongArray;
 
 /**
  * Implementation of a Bloom-filter, as described here:
@@ -35,11 +36,13 @@ import java.util.Collection;
  * were proposed in comments in his blog:
  * http://blog.locut.us/2008/01/12/a-decent-stand-alone-java-bloom-filter-implementation/
  *
+ * Several threads can add elements while others look them up: the bits are read and set atomically.
+ *
  * @param <E> Object type that is to be inserted into the Bloom filter, e.g. String or Integer.
  * @author Magnus Skjegstad magnus@skjegstad.com
  */
 public class BloomFilter<E> implements Serializable {
-    private BitSet bitset;
+    private final AtomicLongArray bits; // 64 bits of the filter per value, in the order of BitSet#toLongArray()
     private int bitSetSize;
     private double bitsPerElement;
     private int expectedNumberOfFilterElements; // expected (maximum) number of elements to be added
@@ -74,7 +77,7 @@ public class BloomFilter<E> implements Serializable {
       this.bitsPerElement = c;
       this.bitSetSize = (int)Math.ceil(c * n);
       numberOfAddedElements = 0;
-      this.bitset = new BitSet(bitSetSize);
+      this.bits = new AtomicLongArray(bitSetSize / Long.SIZE + 1);
     }
 
     /**
@@ -110,11 +113,11 @@ public class BloomFilter<E> implements Serializable {
      * @param bitSetSize defines how many bits should be used for the filter.
      * @param expectedNumberOfFilterElements defines the maximum number of elements the filter is expected to contain.
      * @param actualNumberOfFilterElements specifies how many elements have been inserted into the <code>filterData</code> BitSet.
-     * @param filterData a BitSet representing an existing Bloom filter.
+     * @param filterData a BitSet representing an existing Bloom filter, its bits are copied.
      */
     public BloomFilter(int bitSetSize, int expectedNumberOfFilterElements, int actualNumberOfFilterElements, BitSet filterData) {
         this(bitSetSize, expectedNumberOfFilterElements);
-        this.bitset = filterData;
+        filterData.stream().forEach(bit -> setBit(bit, true));
         this.numberOfAddedElements = actualNumberOfFilterElements;
     }
 
@@ -184,10 +187,7 @@ public class BloomFilter<E> implements Serializable {
         if (this.bitSetSize != other.bitSetSize) {
             return false;
         }
-        if (this.bitset != other.bitset && (this.bitset == null || !this.bitset.equals(other.bitset))) {
-            return false;
-        }
-        return true;
+        return getBitSet().equals(other.getBitSet());
     }
 
     /**
@@ -197,7 +197,7 @@ public class BloomFilter<E> implements Serializable {
     @Override
     public int hashCode() {
         int hash = 7;
-        hash = 61 * hash + (this.bitset != null ? this.bitset.hashCode() : 0);
+        hash = 61 * hash + getBitSet().hashCode();
         hash = 61 * hash + this.expectedNumberOfFilterElements;
         hash = 61 * hash + this.bitSetSize;
         hash = 61 * hash + this.k;
@@ -260,8 +260,10 @@ public class BloomFilter<E> implements Serializable {
     /**
      * Sets all bits to false in the Bloom filter.
      */
-    public void clear() {
-        bitset.clear();
+    public synchronized void clear() {
+        for (int i = 0; i < bits.length(); i++) {
+            bits.set(i, 0);
+        }
         numberOfAddedElements = 0;
     }
 
@@ -271,13 +273,13 @@ public class BloomFilter<E> implements Serializable {
      *
      * @param element is an element to register in the Bloom filter.
      */
-    public void add(E element) {
+    public synchronized void add(E element) {
        long hash;
        String valString = element.toString();
        for (int x = 0; x < k; x++) {
            hash = createHash(valString + Integer.toString(x));
            hash = hash % (long)bitSetSize;
-           bitset.set(Math.abs((int)hash), true);
+           setBit(Math.abs((int)hash), true);
        }
        numberOfAddedElements ++;
     }
@@ -305,7 +307,7 @@ public class BloomFilter<E> implements Serializable {
        for (int x = 0; x < k; x++) {
            hash = createHash(valString + Integer.toString(x));
            hash = hash % (long)bitSetSize;
-           if (!bitset.get(Math.abs((int)hash)))
+           if (!getBit(Math.abs((int)hash)))
                return false;
        }
        return true;
@@ -331,7 +333,7 @@ public class BloomFilter<E> implements Serializable {
      * @return true if the bit is set, false if it is not.
      */
     public boolean getBit(int bit) {
-        return bitset.get(bit);
+        return (bits.get(bit / Long.SIZE) & (1L << bit % Long.SIZE)) != 0;
     }
 
     /**
@@ -340,15 +342,20 @@ public class BloomFilter<E> implements Serializable {
      * @param value If true, the bit is set. If false, the bit is cleared.
      */
     public void setBit(int bit, boolean value) {
-        bitset.set(bit, value);
+        long mask = 1L << bit % Long.SIZE;
+        bits.getAndUpdate(bit / Long.SIZE, word -> value ? word | mask : word & ~mask);
     }
 
     /**
-     * Return the bit set used to store the Bloom filter.
+     * Return a copy of the bits of the Bloom filter.
      * @return bit set representing the Bloom filter.
      */
     public BitSet getBitSet() {
-        return bitset;
+        long[] words = new long[bits.length()];
+        for (int i = 0; i < words.length; i++) {
+            words[i] = bits.get(i);
+        }
+        return BitSet.valueOf(words);
     }
 
     /**

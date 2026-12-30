@@ -66,7 +66,9 @@ import org.infinispan.CacheSet;
 import org.infinispan.context.Flag;
 import org.infinispan.lifecycle.ComponentStatus;
 import org.infinispan.notifications.Listener;
+import org.infinispan.notifications.cachelistener.annotation.CacheEntryCreated;
 import org.infinispan.notifications.cachelistener.annotation.CacheEntryModified;
+import org.infinispan.notifications.cachelistener.event.CacheEntryCreatedEvent;
 import org.infinispan.notifications.cachelistener.event.CacheEntryModifiedEvent;
 import org.picocontainer.Startable;
 
@@ -86,6 +88,7 @@ import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.BiConsumer;
 
 import javax.jcr.PropertyType;
 import javax.jcr.RepositoryException;
@@ -557,6 +560,7 @@ public class ISPNCacheWorkspaceStorageCache implements WorkspaceStorageCache, Ba
          cache.beginTransaction();
          Set<String> idsToSkip = null;
          List<ItemState> states = itemStates.getAllStates();
+         SavedACLs savedACLs = new SavedACLs(states);
          for (int i = 0, length = states.size(); i < length; i++)
          {
             ItemState state = states.get(i);
@@ -614,7 +618,7 @@ public class ISPNCacheWorkspaceStorageCache implements WorkspaceStorageCache, Ba
                if (state.isPersisted())
                {
                   // update subtree ACLs
-                  updateMixin((NodeData)state.getData(), cachedNodes, lostIds);
+                  updateMixin((NodeData)state.getData(), cachedNodes, lostIds, savedACLs);
                }
             }
 
@@ -624,7 +628,7 @@ public class ISPNCacheWorkspaceStorageCache implements WorkspaceStorageCache, Ba
             }
          }
 
-         recomputeRemovedACLs(states, lostIds, cachedNodes);
+         computeSavedNodesACLs(states, lostIds, cachedNodes, savedACLs);
 
          cache.commitTransaction();
          rollback = false;
@@ -1324,18 +1328,22 @@ public class ISPNCacheWorkspaceStorageCache implements WorkspaceStorageCache, Ba
    }
 
    /**
-    * Update Node's mixin and ACL.
+    * Update Node's mixin and ACL, computed as {@link #withSharedACL(NodeData, SavedACLs)} says.
     *
     * @param node NodeData
     * @param cachedNodes the cached nodes grouped by parent, shared by the whole changes log
     * @param lostIds the identifiers of the nodes losing exo:owneable or exo:privilegeable, completed by this method
+    * @param savedACLs the owners and permission entries the changes log gives
     */
-   protected void updateMixin(NodeData node, CachedNodesByParent cachedNodes, Set<String> lostIds)
+   private void updateMixin(NodeData node, CachedNodesByParent cachedNodes, Set<String> lostIds, SavedACLs savedACLs)
    {
       // what the changes applied so far leave, a mixin type added earlier in the log included
       Object data = getAfterChanges(node.getIdentifier());
+      NodeData computedNode = withSharedACL(node, savedACLs);
+      AccessControlList acl = computedNode == null ? node.getACL() : computedNode.getACL();
       // what the cache holds before the log is applied
-      Object committedData = cache.put(new CacheId(getOwnerId(), node.getIdentifier()), node, true);
+      Object committedData =
+         cache.put(new CacheId(getOwnerId(), node.getIdentifier()), computedNode == null ? node : computedNode, true);
       // prevent update NullNodeData
       if (!(data instanceof NullNodeData))
       {
@@ -1349,9 +1357,16 @@ public class ISPNCacheWorkspaceStorageCache implements WorkspaceStorageCache, Ba
             }
             // do update ACL if needed: when the cache held the node, unless both states already have this ACL
             if (committedData instanceof NodeData && !(committedData instanceof NullNodeData)
-               && (!hasACL(prevData, node.getACL()) || !hasACL((NodeData)committedData, node.getACL())))
+               && (!hasACL(prevData, acl) || !hasACL((NodeData)committedData, acl)))
             {
-               updateChildsACL(node.getIdentifier(), node.getACL(), cachedNodes);
+               if (computedNode == null)
+               {
+                  evictWithInheritingChildren(node.getIdentifier(), cachedNodes);
+               }
+               else
+               {
+                  updateChildsACL(node.getIdentifier(), acl, cachedNodes);
+               }
             }
          }
          else if (LOG.isDebugEnabled())
@@ -1362,16 +1377,18 @@ public class ISPNCacheWorkspaceStorageCache implements WorkspaceStorageCache, Ba
    }
 
    /**
-    * Recomputes the ACL of the nodes that lost exo:owneable or exo:privilegeable, and of the nodes of the log
-    * inheriting from them, from the ACL of their parent as the cache holds it once all the states are applied: the ACL
-    * the log carries for them was computed from the parent as the session saw it. They are evicted, with the cached
-    * nodes inheriting from them, when the cache holds no ACL for the parent.
+    * Computes the ACL of the nodes of the log, once all the states are applied, as
+    * {@link #withSharedACL(NodeData, SavedACLs)} says: the ACL the log carries for them was computed from the nodes as
+    * the session saw them. They are evicted when the cache does not hold what their ACL is computed from. The cached
+    * nodes inheriting from a node that lost exo:owneable or exo:privilegeable are updated, or evicted, with it.
     *
     * @param states the states of the changes log
     * @param lostIds the identifiers of the nodes whose mixin change was seen to take one of these mixin types
     * @param cachedNodes the cached nodes grouped by parent, shared by the whole changes log
+    * @param savedACLs the owners and permission entries the changes log gives
     */
-   private void recomputeRemovedACLs(List<ItemState> states, Set<String> lostIds, CachedNodesByParent cachedNodes)
+   private void computeSavedNodesACLs(List<ItemState> states, Set<String> lostIds, CachedNodesByParent cachedNodes,
+      SavedACLs savedACLs)
    {
       // the deleted properties show the loss of a node the cache does not know
       Set<String> removedOwnerIds = new HashSet<String>();
@@ -1390,10 +1407,6 @@ public class ISPNCacheWorkspaceStorageCache implements WorkspaceStorageCache, Ba
             }
          }
       }
-      if (lostIds.isEmpty() && removedOwnerIds.isEmpty() && removedPermissionsIds.isEmpty())
-      {
-         return;
-      }
       // the last data the log gives to each node it does not delete
       Map<String, NodeData> savedNodes = new LinkedHashMap<String, NodeData>();
       for (ItemState state : states)
@@ -1411,7 +1424,6 @@ public class ISPNCacheWorkspaceStorageCache implements WorkspaceStorageCache, Ba
          }
       }
       List<NodeData> lostNodes = new ArrayList<NodeData>();
-      Set<String> lostNodeIds = new HashSet<String>();
       for (NodeData node : savedNodes.values())
       {
          if (lostIds.contains(node.getIdentifier())
@@ -1419,18 +1431,9 @@ public class ISPNCacheWorkspaceStorageCache implements WorkspaceStorageCache, Ba
             || removedPermissionsIds.contains(node.getIdentifier()) && !hasMixin(node, Constants.EXO_PRIVILEGEABLE))
          {
             lostNodes.add(node);
-            lostNodeIds.add(node.getIdentifier());
          }
       }
-      List<NodeData> nodes = new ArrayList<NodeData>(lostNodes);
-      for (NodeData node : savedNodes.values())
-      {
-         if (!lostNodeIds.contains(node.getIdentifier()) && inheritsACL(node)
-            && lostNodes.stream().anyMatch(lost -> node.getQPath().isDescendantOf(lost.getQPath())))
-         {
-            nodes.add(node);
-         }
-      }
+      List<NodeData> nodes = new ArrayList<NodeData>(savedNodes.values());
       // a parent before its children
       Collections.sort(nodes, Comparator.comparingInt((NodeData node) -> node.getQPath().getEntries().length));
       for (NodeData savedNode : nodes)
@@ -1442,19 +1445,29 @@ public class ISPNCacheWorkspaceStorageCache implements WorkspaceStorageCache, Ba
          {
             continue;
          }
-         NodeData node = (NodeData)data;
-         // the root node has no parent, the ACL it gets from it is the default one
-         Object parent = node.getParentIdentifier() == null ? null : getAfterChanges(node.getParentIdentifier());
-         if (node.getParentIdentifier() == null || parent instanceof NodeData && !(parent instanceof NullItemData))
+         NodeData node = withSharedACL((NodeData)data, savedACLs);
+         boolean withChildren =
+            lostNodes.stream().anyMatch(
+               lost -> lost == savedNode || savedNode.getQPath().isDescendantOf(lost.getQPath()))
+               && inheritsACL(savedNode);
+         if (node == null && withChildren)
          {
-            AccessControlList acl =
-               inheritedACL(node, parent == null ? new AccessControlList() : ((NodeData)parent).getACL());
-            cache.put(new CacheId(getOwnerId(), id), withACL(node, acl));
-            updateChildsACL(id, acl, cachedNodes);
+            evictWithInheritingChildren(id, cachedNodes);
+         }
+         else if (node == null)
+         {
+            cache.remove(new CacheId(getOwnerId(), id));
          }
          else
          {
-            evictWithInheritingChildren(id, cachedNodes);
+            if (node != data)
+            {
+               cache.put(new CacheId(getOwnerId(), id), node);
+            }
+            if (withChildren)
+            {
+               updateChildsACL(id, node.getACL(), cachedNodes);
+            }
          }
       }
    }
@@ -1516,6 +1529,109 @@ public class ISPNCacheWorkspaceStorageCache implements WorkspaceStorageCache, Ba
       }
       return new AccessControlList(owneable ? node.getACL().getOwner() : parentAcl.getOwner(),
          privilegeable ? node.getACL().getPermissionEntries() : parentAcl.getPermissionEntries());
+   }
+
+   /**
+    * Gives a saved node with the ACL to share, whatever the session held: a part the node inherits, its owner or its
+    * permission entries, comes from its parent as the changes applied so far leave it; a part of its own comes from the
+    * log when the log gives it, else from the node as the cache holds it before the save.
+    *
+    * @param node the node, as the session saved it
+    * @param savedACLs the owners and permission entries the changes log gives
+    * @return the node with this ACL, the given instance when it already has it, null when the cache does not hold a node
+    *         a part comes from
+    */
+   private NodeData withSharedACL(NodeData node, SavedACLs savedACLs)
+   {
+      if (node.getACL() == null)
+      {
+         return node;
+      }
+      AccessControlList ownerAcl = aclOfPart(node, Constants.EXO_OWNEABLE, savedACLs.ownerIds);
+      AccessControlList entriesAcl = aclOfPart(node, Constants.EXO_PRIVILEGEABLE, savedACLs.permissionsIds);
+      if (ownerAcl == null || entriesAcl == null)
+      {
+         return null;
+      }
+      AccessControlList acl =
+         ownerAcl == entriesAcl ? ownerAcl : new AccessControlList(ownerAcl.getOwner(),
+            entriesAcl.getPermissionEntries());
+      return hasACL(node, acl) ? node : withACL(node, acl);
+   }
+
+   /**
+    * Gives the ACL a part of the ACL of a saved node comes from.
+    *
+    * @param mixin the mixin type of the nodes having this part of their own
+    * @param savedIds the identifiers of the nodes the changes log gives this part to
+    * @return the ACL, null when the cache does not hold it
+    */
+   private AccessControlList aclOfPart(NodeData node, InternalQName mixin, Set<String> savedIds)
+   {
+      Object holder;
+      if (hasMixin(node, mixin))
+      {
+         if (savedIds.contains(node.getIdentifier()))
+         {
+            return node.getACL();
+         }
+         holder = cache.get(new CacheId(getOwnerId(), node.getIdentifier()));
+      }
+      else if (node.getParentIdentifier() == null)
+      {
+         // the root node has no parent, the ACL it gets from it is the default one
+         return new AccessControlList();
+      }
+      else
+      {
+         holder = getAfterChanges(node.getParentIdentifier());
+      }
+      if (!(holder instanceof NodeData) || holder instanceof NullItemData
+         || hasMixin(node, mixin) && !hasMixin((NodeData)holder, mixin))
+      {
+         return null;
+      }
+      return ((NodeData)holder).getACL();
+   }
+
+   /**
+    * The nodes a changes log gives an owner or permission entries of their own to: the ones it adds, and the ones it
+    * changes the exo:owner or the exo:permissions property of. The states of the items that only follow a moved node
+    * are not persisted, and change none of them.
+    */
+   private static class SavedACLs
+   {
+      private final Set<String> ownerIds = new HashSet<String>();
+
+      private final Set<String> permissionsIds = new HashSet<String>();
+
+      SavedACLs(List<ItemState> states)
+      {
+         for (ItemState state : states)
+         {
+            ItemData data = state.getData();
+            if (!state.isPersisted())
+            {
+               continue;
+            }
+            if (state.isNode())
+            {
+               if (state.isAdded())
+               {
+                  ownerIds.add(data.getIdentifier());
+                  permissionsIds.add(data.getIdentifier());
+               }
+            }
+            else if (Constants.EXO_OWNER.equals(data.getQPath().getName()))
+            {
+               ownerIds.add(data.getParentIdentifier());
+            }
+            else if (Constants.EXO_PERMISSIONS.equals(data.getQPath().getName()))
+            {
+               permissionsIds.add(data.getParentIdentifier());
+            }
+         }
+      }
    }
 
    private static NodeData withACL(NodeData node, AccessControlList acl)
@@ -1805,10 +1921,11 @@ public class ISPNCacheWorkspaceStorageCache implements WorkspaceStorageCache, Ba
    }
 
    /**
-    * Called when a cache entry corresponding to the given node has item updated
-    * @param data the item corresponding to the updated cache entry
+    * Called when the cache entry of an item is created or updated, by this server or by another one
+    * @param data the item corresponding to the cache entry
+    * @param notification the method of the listeners to call
     */
-   private void onCacheEntryUpdated(ItemData data)
+   private void notifyListeners(ItemData data, BiConsumer<WorkspaceStorageCacheListener, ItemData> notification)
    {
       if (data == null || data instanceof NullItemData)
       {
@@ -1818,11 +1935,11 @@ public class ISPNCacheWorkspaceStorageCache implements WorkspaceStorageCache, Ba
       {
          try
          {
-            listener.onCacheEntryUpdated(data);
+            notification.accept(listener, data);
          }
          catch (RuntimeException e) //NOSONAR
          {
-            LOG.warn("The method onCacheEntryUpdated fails for the listener " + listener.getClass(), e);
+            LOG.warn("The notification of a cache entry fails for the listener " + listener.getClass(), e);
          }
       }
    }
@@ -1919,13 +2036,21 @@ public class ISPNCacheWorkspaceStorageCache implements WorkspaceStorageCache, Ba
    public class CacheEventListener
    {
 
+      @CacheEntryCreated
+      public void cacheEntryCreated(CacheEntryCreatedEvent evt)
+      {
+         if (!evt.isPre() && evt.getKey() instanceof CacheId)
+         {
+            notifyListeners((ItemData)evt.getValue(), WorkspaceStorageCacheListener::onCacheEntryAdded);
+         }
+      }
+
       @CacheEntryModified
       public void cacheEntryModified(CacheEntryModifiedEvent evt)
       {
          if (!evt.isPre() && evt.getKey() instanceof CacheId)
          {
-            final ItemData value = (ItemData)evt.getValue();
-            onCacheEntryUpdated(value);
+            notifyListeners((ItemData)evt.getValue(), WorkspaceStorageCacheListener::onCacheEntryUpdated);
          }
       }
    }
