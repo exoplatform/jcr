@@ -202,8 +202,47 @@ public class TestChangedFolders
       folders.mark(Collections.singletonList(after));
 
       assertEquals(Collections.emptyList(), folders.getChangesSince(save, node(folder, "file")));
-      assertEquals(Collections.singletonList(after), folders.getChangesSince(save, node(other, "file")));
+      assertEquals(Collections.singletonList(new ChangedACL("other", path(other), false, true, true)),
+         folders.getChangesSince(save, node(other, "file")));
       folders.end(save);
+   }
+
+   /**
+    * A change sent again while its mark lives makes the mark live longer, and is not a new change for the saves begun
+    * since the first time. Another part of the node, a new change, or a change whose mark is lifted already is one.
+    */
+   @Test
+   public void testChangeSentAgain()
+   {
+      NodeData folder = node(root(), "folder");
+      NodeData file = node(folder, "file");
+      List<ChangedACL> change = Collections.singletonList(new ChangedACL("folder", path(folder), false, true));
+      List<ChangedACL> again = Collections.singletonList(new ChangedACL("folder", path(folder), false, true, true));
+      Access before = folders.start();
+      folders.mark(change);
+      Access save = folders.start();
+      folders.mark(again);
+      assertEquals("Begun before the change", again, folders.getChangesSince(before, file));
+      assertEquals("Begun after the change", Collections.emptyList(), folders.getChangesSince(save, file));
+      folders.end(before);
+      folders.clean(0);
+      assertTrue("A save begun before the change was sent again is in progress", folders.isChanged(file));
+
+      folders.mark(Collections.singletonList(new ChangedACL("folder", path(folder), true, false, true)));
+      assertEquals("The owner too", Collections.singletonList(new ChangedACL("folder", path(folder), true, true, true)),
+         folders.getChangesSince(save, file));
+      Access next = folders.start();
+      folders.mark(change);
+      assertEquals("A new change", 1, folders.getChangesSince(next, file).size());
+
+      folders.end(save);
+      folders.end(next);
+      folders.clean(0);
+      assertFalse(folders.isChanged(file));
+      Access last = folders.start();
+      folders.mark(again);
+      assertEquals("The former mark is lifted", again, folders.getChangesSince(last, file));
+      folders.end(last);
    }
 
    private void assertChanged(List<NodeData> nodes, boolean... expected)

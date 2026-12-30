@@ -77,6 +77,7 @@ public class CacheChangedACLs extends CacheKey
          out.writeObject(change.path());
          out.writeBoolean(change.owner());
          out.writeBoolean(change.permissions());
+         out.writeBoolean(change.repeated());
       }
    }
 
@@ -93,7 +94,7 @@ public class CacheChangedACLs extends CacheKey
       for (int i = 0; i < size; i++)
       {
          changes.add(new ChangedACL((String)in.readObject(), (String)in.readObject(), in.readBoolean(),
-            in.readBoolean()));
+            in.readBoolean(), in.readBoolean()));
       }
    }
 
@@ -101,8 +102,13 @@ public class CacheChangedACLs extends CacheKey
     * A node whose own owner or own permission entries a save adds, changes or removes.
     *
     * @param path the path of the node, null for a node the save adds
+    * @param repeated whether it is the change of another save, which this one sends again
     */
-   record ChangedACL(String id, String path, boolean owner, boolean permissions)
+   record ChangedACL(String id, String path, boolean owner, boolean permissions, boolean repeated)
    {
+      ChangedACL(String id, String path, boolean owner, boolean permissions)
+      {
+         this(id, path, owner, permissions, false);
+      }
    }
 }

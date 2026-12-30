@@ -254,7 +254,7 @@ public class TestClusterCacheValues
 
    private static CacheChangedACLs changedACLs()
    {
-      return new CacheChangedACLs("workspace", false, List.of(new ChangedACL("node-id", "[]:1[]node:1", true, false),
+      return new CacheChangedACLs("workspace", false, List.of(new ChangedACL("node-id", "[]:1[]node:1", true, false, true),
                                                               new ChangedACL("added-id", null, false, true)));
    }
 

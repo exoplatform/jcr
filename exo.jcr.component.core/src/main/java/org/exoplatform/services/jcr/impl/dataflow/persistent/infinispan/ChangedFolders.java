@@ -108,7 +108,8 @@ final class ChangedFolders
    }
 
    /**
-    * Marks nodes, again for the ones which have a mark already.
+    * Marks nodes, again for the ones which have a mark already. The mark of a change sent again lives longer, it is not
+    * a new one for the saves in progress.
     */
    synchronized void mark(Collection<ChangedACL> changes)
    {
@@ -188,16 +189,19 @@ final class ChangedFolders
    }
 
    /**
-    * Gives the changes, marked since a save started, of a node it saved or of the ones this node inherits from.
+    * Gives the changes, first marked since a save started, of a node it saved or of the ones this node inherits from.
+    * The save sends them again. A save that started after the first mark has nothing to send again: it found the changed
+    * nodes marked.
     */
    List<ChangedACL> getChangesSince(Access access, NodeData node)
    {
       List<ChangedACL> changes = new ArrayList<ChangedACL>();
       for (Mark mark : getMarks(node))
       {
-         if (mark.number > access.lastMark)
+         if (mark.firstNumber > access.lastMark)
          {
-            changes.add(mark.change);
+            ChangedACL change = mark.change;
+            changes.add(new ChangedACL(change.id(), change.path(), change.owner(), change.permissions(), true));
          }
       }
       return changes;
@@ -249,14 +253,28 @@ final class ChangedFolders
    {
       private final ChangedACL change;
 
+      /**
+       * The number of the last change, sent again or not: the pass waits for the reads and saves begun before it.
+       */
       private final long number;
+
+      /**
+       * The number of the last change that was a new one here: the saves begun before it send it again.
+       */
+      private final long firstNumber;
 
       private final long time = System.nanoTime();
 
       private Mark(ChangedACL change, long number)
       {
+         this(change, number, number);
+      }
+
+      private Mark(ChangedACL change, long number, long firstNumber)
+      {
          this.change = change;
          this.number = number;
+         this.firstNumber = firstNumber;
       }
 
       /**
@@ -265,8 +283,10 @@ final class ChangedFolders
       private static Mark addTo(Mark former, Mark mark)
       {
          ChangedACL change = mark.change;
+         boolean known = change.repeated() && (former.change.owner() || !change.owner())
+            && (former.change.permissions() || !change.permissions());
          return new Mark(new ChangedACL(change.id(), change.path(), change.owner() || former.change.owner(),
-            change.permissions() || former.change.permissions()), mark.number);
+            change.permissions() || former.change.permissions()), mark.number, known ? former.firstNumber : mark.number);
       }
 
       private boolean isInheritedBy(NodeData node)

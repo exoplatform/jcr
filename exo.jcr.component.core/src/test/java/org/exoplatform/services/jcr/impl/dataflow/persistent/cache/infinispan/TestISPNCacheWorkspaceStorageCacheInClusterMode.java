@@ -36,6 +36,7 @@ import org.exoplatform.services.jcr.dataflow.persistent.MandatoryItemsPersistenc
 import org.exoplatform.services.jcr.dataflow.persistent.PersistedNodeData;
 import org.exoplatform.services.jcr.dataflow.persistent.PersistedPropertyData;
 import org.exoplatform.services.jcr.dataflow.persistent.WorkspaceStorageCache;
+import org.exoplatform.services.jcr.dataflow.persistent.WorkspaceStorageCache.StorageAccess;
 import org.exoplatform.services.jcr.dataflow.persistent.WorkspaceStorageCacheListener;
 import org.exoplatform.services.jcr.datamodel.InternalQName;
 import org.exoplatform.services.jcr.datamodel.ItemData;
@@ -70,6 +71,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -78,11 +80,13 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 import javax.jcr.PropertyType;
 import javax.jcr.RepositoryException;
 
 import jakarta.transaction.Status;
+import jakarta.transaction.Synchronization;
 import jakarta.transaction.Transaction;
 import jakarta.transaction.TransactionManager;
 
@@ -103,13 +107,26 @@ public class TestISPNCacheWorkspaceStorageCacheInClusterMode extends TestWorkspa
       return getCacheImpl(REPLICATED);
    }
 
+   /**
+    * The cache manager of each cache, as the factory holds it
+    */
+   @SuppressWarnings("rawtypes")
+   private final Map<ISPNCacheWorkspaceStorageCache, Map> cacheManagers =
+      new IdentityHashMap<ISPNCacheWorkspaceStorageCache, Map>();
+
+   @SuppressWarnings("rawtypes")
+   private static Map cacheManagersOfTheFactory() throws ReflectiveOperationException
+   {
+      Field singletonField = ISPNCacheFactory.class.getDeclaredField("CACHE_MANAGERS");
+      singletonField.setAccessible(true);
+      return (Map)singletonField.get(null);
+   }
+
    @SuppressWarnings({"rawtypes", "unchecked"})
    private ISPNCacheWorkspaceStorageCache getCacheImpl(String configuration) throws Exception
    {
       // Clear the Cache Factory to avoid getting several times the same cache
-      Field singletonField = ISPNCacheFactory.class.getDeclaredField("CACHE_MANAGERS");
-      singletonField.setAccessible(true);
-      Map map = (Map)singletonField.get(null);
+      Map map = cacheManagersOfTheFactory();
       Map backupMap = new HashMap(map);
       map.clear();
       ArrayList<SimpleParameterEntry> list = new ArrayList<SimpleParameterEntry>();
@@ -124,7 +141,10 @@ public class TestISPNCacheWorkspaceStorageCacheInClusterMode extends TestWorkspa
       workspaceEntry.setUniqueName("MyWorkspace");
       try
       {
-         return new ISPNCacheWorkspaceStorageCache(workspaceEntry, new ConfigurationManagerImpl());
+         ISPNCacheWorkspaceStorageCache cache =
+            new ISPNCacheWorkspaceStorageCache(workspaceEntry, new ConfigurationManagerImpl());
+         cacheManagers.put(cache, new HashMap(map));
+         return cache;
       }
       finally
       {
@@ -265,17 +285,27 @@ public class TestISPNCacheWorkspaceStorageCacheInClusterMode extends TestWorkspa
    }
 
    /**
-    * The first read of a transaction counts until the end of the transaction, which may give the same state later.
+    * The first read of a transaction, even one that caches nothing, counts until the end of the transaction, which may
+    * give the same state later.
     */
    public void testReadInATransactionCountsUntilItsEnd() throws Exception
    {
+      assertReadCountsUntilTheEndOfItsTransaction(server -> server.getItemData(FILE_ID));
+      assertReadCountsUntilTheEndOfItsTransaction(server -> server.getLastOrderNumber(node(FOLDER_ID, FOLDER_PATH,
+         TOP_ID, new InternalQName[0], TOP_ACL)));
+   }
+
+   private void assertReadCountsUntilTheEndOfItsTransaction(StorageRead firstRead) throws Exception
+   {
       inTwoServers(REPLICATED, (storage, server1, server2) -> {
          WorkspaceStorageCache cache2 = server2.getCache();
+         NodeData file = (NodeData)server2.getItemData(FILE_ID);
+         ((ISPNCacheWorkspaceStorageCache)cache2).clean();
          TransactionManager transactions = ((ISPNCacheWorkspaceStorageCache)cache2).getTransactionManager();
          transactions.begin();
          try
          {
-            NodeData file = (NodeData)server2.getItemData(FILE_ID);
+            firstRead.read(server2);
             inAnotherThread(() -> changeFolder(storage, server1));
             TesterISPNCacheWorkspaceStorageCache.removeChangedNodes(cache2);
             cache2.put(file);
@@ -288,6 +318,104 @@ public class TestISPNCacheWorkspaceStorageCacheInClusterMode extends TestWorkspa
          TesterISPNCacheWorkspaceStorageCache.removeChangedNodes(cache2);
          server2.getItemData(FILE_ID);
          assertNotNull("The file is cached again after the transaction", cache2.get(FILE_ID));
+      });
+   }
+
+   private interface StorageRead
+   {
+      void read(CacheableWorkspaceDataManager server) throws Exception;
+   }
+
+   /**
+    * A transaction ends during its first read, or during a later one that gives the state of the first: what the read
+    * gives is not served, and the file is cached again afterwards.
+    */
+   public void testTransactionThatEndsDuringARead() throws Exception
+   {
+      for (boolean firstRead : new boolean[]{true, false})
+      {
+         inTwoServers(REPLICATED, (storage, server1, server2) -> {
+            String message = firstRead ? "The first read" : "A later read";
+            WorkspaceStorageCache cache2 = server2.getCache();
+            NodeData folder = (NodeData)server2.getItemData(FOLDER_ID);
+            AccessControlList[] folderAcl = new AccessControlList[1];
+            TransactionManager transactions = ((ISPNCacheWorkspaceStorageCache)cache2).getTransactionManager();
+            transactions.begin();
+            try
+            {
+               if (!firstRead)
+               {
+                  server2.getItemData(FILE_ID);
+                  inAnotherThread(() -> folderAcl[0] = changeFolder(storage, server1));
+                  // the transaction still gives the folder as before the change
+                  storage.put(FOLDER_ID, FOLDER_PATH, TOP_ID, new InternalQName[0], null);
+               }
+               storage.duringNextRead = () -> {
+                  if (firstRead)
+                  {
+                     inAnotherThread(() -> folderAcl[0] = changeFolder(storage, server1));
+                  }
+                  else
+                  {
+                     storage.put(FOLDER_ID, FOLDER_PATH, TOP_ID, PRIVILEGEABLE, new AccessControlList(null, folderAcl[0]
+                        .getPermissionEntries()));
+                  }
+                  transactions.rollback();
+                  TesterISPNCacheWorkspaceStorageCache.removeChangedNodes(cache2);
+               };
+               server2.getChildNodesData(folder);
+            }
+            finally
+            {
+               if (transactions.getStatus() != Status.STATUS_NO_TRANSACTION)
+               {
+                  transactions.rollback();
+               }
+            }
+
+            assertNull(message + " is over", storage.duringNextRead);
+            assertEquals(message, folderAcl[0].dump(), fileACL(server2));
+            TesterISPNCacheWorkspaceStorageCache.removeChangedNodes(cache2);
+            assertEquals(message + ", after the pass", folderAcl[0].dump(), fileACL(server2));
+            assertNotNull(message + ", the file is cached again", cache2.get(FILE_ID));
+         });
+      }
+   }
+
+   /**
+    * Saves add files below a changed folder, on one server then on the other, each one begun before the former one is
+    * committed, and the first one before the change. The first one sends the change again, the others do not: the pass
+    * that follows each of them lets the file be cached on both servers.
+    */
+   public void testFolderChangedBeforeSavesThatOverlap() throws Exception
+   {
+      inEachMode((storage, server1, server2) -> {
+         CacheableWorkspaceDataManager[] servers = {server1, server2};
+         StorageAccess save = server1.getCache().startStorageAccess();
+         AccessControlList folderAcl = changeFolder(storage, server1);
+         for (int i = 0; i < 20; i++)
+         {
+            StorageAccess next = servers[(i + 1) % 2].getCache().startStorageAccess();
+            String id = "acl-added" + i;
+            QPath path = QPath.makeChildPath(FOLDER_PATH, new QName("", id), 1, id);
+            storage.put(id, path, FOLDER_ID, new InternalQName[0], null);
+            PlainChangesLog log = new PlainChangesLogImpl();
+            log.add(ItemState.createAddedState(node(id, path, FOLDER_ID, new InternalQName[0], folderAcl)));
+            ItemStateChangesLog changes = new TransactionChangesLog(log);
+            servers[i % 2].getCache().onSaveItems(changes);
+            save.committed(changes);
+            save.end();
+            save = next;
+
+            for (CacheableWorkspaceDataManager server : servers)
+            {
+               TesterISPNCacheWorkspaceStorageCache.removeChangedNodes(server.getCache());
+               String message = "After save " + i + " on server " + (server == server1 ? 1 : 2);
+               assertEquals(message, folderAcl.dump(), fileACL(server));
+               assertTrue(message + ", the file is cached", i == 0 || server.getCache().get(FILE_ID) != null);
+            }
+         }
+         save.end();
       });
    }
 
@@ -646,6 +774,14 @@ public class TestISPNCacheWorkspaceStorageCacheInClusterMode extends TestWorkspa
     */
    public void testReadInATransactionThatEndsMeanwhile() throws Exception
    {
+      assertReadEndsWithItsTransaction(synchronization -> {
+         throw new IllegalStateException("The transaction is not active");
+      });
+      assertReadEndsWithItsTransaction(synchronization -> synchronization.afterCompletion(Status.STATUS_ROLLEDBACK));
+   }
+
+   private void assertReadEndsWithItsTransaction(Consumer<Synchronization> registration) throws Exception
+   {
       inTwoServers(REPLICATED, (storage, server1, server2) -> {
          TransactionManager transactions = ((ISPNCacheWorkspaceStorageCache)server2.getCache()).getTransactionManager();
          Transaction ending = (Transaction)Proxy.newProxyInstance(getClass().getClassLoader(),
@@ -655,7 +791,8 @@ public class TestISPNCacheWorkspaceStorageCacheInClusterMode extends TestWorkspa
                   case "getStatus" :
                      return Status.STATUS_ACTIVE;
                   case "registerSynchronization" :
-                     throw new IllegalStateException("The transaction is not active");
+                     registration.accept((Synchronization)args[0]);
+                     return null;
                   case "hashCode" :
                      return System.identityHashCode(proxy);
                   case "equals" :
@@ -677,6 +814,9 @@ public class TestISPNCacheWorkspaceStorageCacheInClusterMode extends TestWorkspa
          {
             field.set(server2, transactions);
          }
+         Field transactionsField = CacheableWorkspaceDataManager.class.getDeclaredField("readingTransactions");
+         transactionsField.setAccessible(true);
+         assertEquals("Transactions in progress", Collections.emptyMap(), transactionsField.get(server2));
          AccessControlList folderAcl = changeFolder(storage, server1);
          TesterISPNCacheWorkspaceStorageCache.removeChangedNodes(server2.getCache());
 
@@ -1043,6 +1183,12 @@ public class TestISPNCacheWorkspaceStorageCacheInClusterMode extends TestWorkspa
             }
 
             @Override
+            public int getLastOrderNumber(NodeData parent) throws RepositoryException
+            {
+               return read("last order number of " + parent.getIdentifier(), children(parent).size() - 1);
+            }
+
+            @Override
             public boolean getChildNodesDataByPage(NodeData parent, int fromOrderNum, int offset, int pageSize,
                List<NodeData> childs) throws RepositoryException
             {
@@ -1135,8 +1281,33 @@ public class TestISPNCacheWorkspaceStorageCacheInClusterMode extends TestWorkspa
       }
    }
 
+   /**
+    * Stops the cache and its manager, which the factory stops with the last cache it knows for it: a manager left running
+    * stays a member of the cluster of the next tests.
+    */
+   @Override
+   @SuppressWarnings({"rawtypes", "unchecked"})
    protected void finalize(ISPNCacheWorkspaceStorageCache cache)
    {
-      TesterISPNCacheWorkspaceStorageCache.stop(cache);
+      try
+      {
+         Map map = cacheManagersOfTheFactory();
+         Map backupMap = new HashMap(map);
+         map.clear();
+         map.putAll(cacheManagers.remove(cache));
+         try
+         {
+            TesterISPNCacheWorkspaceStorageCache.stop(cache);
+         }
+         finally
+         {
+            map.clear();
+            map.putAll(backupMap);
+         }
+      }
+      catch (ReflectiveOperationException e)
+      {
+         throw new IllegalStateException(e);
+      }
    }   
 }

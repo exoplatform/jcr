@@ -1459,7 +1459,7 @@ public class ISPNCacheWorkspaceStorageCache implements WorkspaceStorageCache, Ba
                   {
                      // this save may have moved the node, the change has its path from before
                      changes.add(new ChangedACL(change.id(), node.getQPath().getAsString(), change.owner(),
-                        change.permissions()));
+                        change.permissions(), true));
                   }
                }
             }

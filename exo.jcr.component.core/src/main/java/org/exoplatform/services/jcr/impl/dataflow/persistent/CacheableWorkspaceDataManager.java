@@ -151,7 +151,8 @@ public class CacheableWorkspaceDataManager extends WorkspacePersistentDataManage
    /**
     * The transactions in progress which have read the storage.
     */
-   private final Set<Transaction> readingTransactions = ConcurrentHashMap.newKeySet();
+   private final Map<Transaction, TransactionAccess> readingTransactions =
+      new ConcurrentHashMap<Transaction, TransactionAccess>();
 
    /**
     * The service for executing commands on all nodes of cluster.
@@ -993,7 +994,16 @@ public class CacheableWorkspaceDataManager extends WorkspacePersistentDataManage
     */
    public int getLastOrderNumber(final NodeData nodeData) throws RepositoryException
    {
-      return CacheableWorkspaceDataManager.super.getLastOrderNumber(nodeData);
+      // caches nothing, but may be the first read of a transaction
+      StorageAccess read = startRead();
+      try
+      {
+         return CacheableWorkspaceDataManager.super.getLastOrderNumber(nodeData);
+      }
+      finally
+      {
+         read.end();
+      }
    }
 
    /**
@@ -1062,33 +1072,98 @@ public class CacheableWorkspaceDataManager extends WorkspacePersistentDataManage
    }
    
    /**
-    * Tells the cache that a read of the storage starts. The first one of a transaction lasts as long as the transaction:
-    * the next ones may give what the storage held at that time.
+    * Tells the cache that a read of the storage starts. The reads of a transaction share one access, from the first of
+    * them until the transaction and all its reads have ended: each one may give what the storage held at the first one.
     * 
     * @return the read, to end
     */
    private StorageAccess startRead()
    {
-      StorageAccess read = cache.startStorageAccess();
       try
       {
          Transaction transaction = transactionManager == null ? null : transactionManager.getTransaction();
-         if (transaction != null && transaction.getStatus() == Status.STATUS_ACTIVE
-            && !readingTransactions.contains(transaction))
+         if (transaction != null && transaction.getStatus() == Status.STATUS_ACTIVE)
          {
-            endAfter(transaction, status -> {
-               readingTransactions.remove(transaction);
-               read.end();
-            });
-            readingTransactions.add(transaction);
-            return StorageAccess.IGNORED;
+            TransactionAccess access = readingTransactions.get(transaction);
+            return (access == null ? startTransactionAccess(transaction) : access).startRead();
          }
       }
       catch (RollbackException | SystemException | IllegalStateException e)
       {
          LOG.debug("The read of the storage cannot be related to the transaction", e);
       }
-      return read;
+      return cache.startStorageAccess();
+   }
+
+   private TransactionAccess startTransactionAccess(Transaction transaction) throws RollbackException, SystemException
+   {
+      TransactionAccess access = new TransactionAccess();
+      // before the registration: another thread may complete the transaction right after it
+      readingTransactions.put(transaction, access);
+      boolean registered = false;
+      try
+      {
+         endAfter(transaction, status -> endTransactionAccess(transaction, access));
+         registered = true;
+      }
+      finally
+      {
+         if (!registered)
+         {
+            endTransactionAccess(transaction, access);
+         }
+      }
+      return access;
+   }
+
+   private void endTransactionAccess(Transaction transaction, TransactionAccess access)
+   {
+      readingTransactions.remove(transaction, access);
+      access.end();
+   }
+
+   /**
+    * The access to the storage that the reads of a transaction share.
+    */
+   private final class TransactionAccess
+   {
+      private final StorageAccess access = cache.startStorageAccess();
+
+      /**
+       * The transaction, and its reads in progress: another thread may complete it during one of them.
+       */
+      private int users = 1;
+
+      private synchronized StorageAccess startRead()
+      {
+         if (users == 0)
+         {
+            // the transaction has ended meanwhile
+            return cache.startStorageAccess();
+         }
+         users++;
+         AtomicBoolean ended = new AtomicBoolean();
+         return new StorageAccess()
+         {
+            @Override
+            public void end()
+            {
+               if (ended.compareAndSet(false, true))
+               {
+                  TransactionAccess.this.end();
+               }
+            }
+         };
+      }
+
+      private synchronized void end()
+      {
+         users--;
+         if (users == 0)
+         {
+            access.end();
+         }
+      }
    }
 
    /**
