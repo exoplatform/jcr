@@ -27,6 +27,7 @@ import java.util.Calendar;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Deque;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -848,7 +849,14 @@ public class JCRIndexingServiceImpl implements JCRIndexingService, Startable {
       }
 
       ChangesHolder parentChanges = searchManager.getChanges(parentRemovedNodes, parentAddedNodes);
-      ChangesHolder changes = searchManager.getChanges(removedNodes, addedNodes);
+      // The index may already hold a created node when its creation is applied,
+      // for example after the index was copied from another cluster node, or
+      // when a batch whose marks were not saved is applied again. As an update
+      // does, a creation removes its identifier before it adds the node, at the
+      // cost of one lookup in each persisted index of the workspace.
+      Set<String> identifiersToRemove = new HashSet<>(removedNodes);
+      identifiersToRemove.addAll(addedNodes);
+      ChangesHolder changes = searchManager.getChanges(identifiersToRemove, addedNodes);
 
       searchManager.apply(parentChanges);
       searchManager.apply(changes);
