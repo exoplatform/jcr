@@ -29,6 +29,7 @@ import org.exoplatform.services.jcr.dataflow.ItemStateChangesLog;
 import org.exoplatform.services.jcr.dataflow.persistent.MandatoryItemsPersistenceListener;
 import org.exoplatform.services.jcr.dataflow.persistent.PersistedNodeData;
 import org.exoplatform.services.jcr.dataflow.persistent.WorkspaceStorageCache;
+import org.exoplatform.services.jcr.dataflow.persistent.WorkspaceStorageCache.StorageAccess;
 import org.exoplatform.services.jcr.dataflow.persistent.WorkspaceStorageCacheListener;
 import org.exoplatform.services.jcr.datamodel.InternalQName;
 import org.exoplatform.services.jcr.datamodel.ItemData;
@@ -65,6 +66,7 @@ import java.security.PrivilegedAction;
 import java.security.PrivilegedActionException;
 import java.security.PrivilegedExceptionAction;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -78,9 +80,14 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.IntConsumer;
 import javax.jcr.InvalidItemStateException;
 import javax.jcr.RepositoryException;
+import jakarta.transaction.RollbackException;
 import jakarta.transaction.Status;
+import jakarta.transaction.Synchronization;
+import jakarta.transaction.SystemException;
+import jakarta.transaction.Transaction;
 import jakarta.transaction.TransactionManager;
 
 /**
@@ -140,6 +147,12 @@ public class CacheableWorkspaceDataManager extends WorkspacePersistentDataManage
    private volatile BloomFilter<String> filterPermissions;
 
    private volatile BloomFilter<String> filterOwner;
+
+   /**
+    * The transactions in progress which have read the storage.
+    */
+   private final Map<Transaction, TransactionAccess> readingTransactions =
+      new ConcurrentHashMap<Transaction, TransactionAccess>();
 
    /**
     * The service for executing commands on all nodes of cluster.
@@ -252,6 +265,8 @@ public class CacheableWorkspaceDataManager extends WorkspacePersistentDataManage
        */
       protected CountDownLatch ready = new CountDownLatch(1);
 
+      private StorageAccess access = StorageAccess.IGNORED;
+
       /**
        * DataRequest constructor.
        * 
@@ -318,6 +333,7 @@ public class CacheableWorkspaceDataManager extends WorkspacePersistentDataManage
          {
             request.await();
          }
+         access = startRead();
       }
 
       /**
@@ -326,6 +342,7 @@ public class CacheableWorkspaceDataManager extends WorkspacePersistentDataManage
        */
       void done()
       {
+         access.end();
          this.ready.countDown();
          requestCache.remove(this.hashCode(), this);
       }
@@ -977,7 +994,16 @@ public class CacheableWorkspaceDataManager extends WorkspacePersistentDataManage
     */
    public int getLastOrderNumber(final NodeData nodeData) throws RepositoryException
    {
-      return CacheableWorkspaceDataManager.super.getLastOrderNumber(nodeData);
+      // caches nothing, but may be the first read of a transaction
+      StorageAccess read = startRead();
+      try
+      {
+         return CacheableWorkspaceDataManager.super.getLastOrderNumber(nodeData);
+      }
+      finally
+      {
+         read.end();
+      }
    }
 
    /**
@@ -1045,6 +1071,120 @@ public class CacheableWorkspaceDataManager extends WorkspacePersistentDataManage
       }
    }
    
+   /**
+    * Tells the cache that a read of the storage starts. The reads of a transaction share one access, from the first of
+    * them until the transaction and all its reads have ended: each one may give what the storage held at the first one.
+    * 
+    * @return the read, to end
+    */
+   private StorageAccess startRead()
+   {
+      try
+      {
+         Transaction transaction = transactionManager == null ? null : transactionManager.getTransaction();
+         if (transaction != null && transaction.getStatus() == Status.STATUS_ACTIVE)
+         {
+            TransactionAccess access = readingTransactions.get(transaction);
+            return (access == null ? startTransactionAccess(transaction) : access).startRead();
+         }
+      }
+      catch (RollbackException | SystemException | IllegalStateException e)
+      {
+         LOG.debug("The read of the storage cannot be related to the transaction", e);
+      }
+      return cache.startStorageAccess();
+   }
+
+   private TransactionAccess startTransactionAccess(Transaction transaction) throws RollbackException, SystemException
+   {
+      TransactionAccess access = new TransactionAccess();
+      // before the registration: another thread may complete the transaction right after it
+      readingTransactions.put(transaction, access);
+      boolean registered = false;
+      try
+      {
+         endAfter(transaction, status -> endTransactionAccess(transaction, access));
+         registered = true;
+      }
+      finally
+      {
+         if (!registered)
+         {
+            endTransactionAccess(transaction, access);
+         }
+      }
+      return access;
+   }
+
+   private void endTransactionAccess(Transaction transaction, TransactionAccess access)
+   {
+      readingTransactions.remove(transaction, access);
+      access.end();
+   }
+
+   /**
+    * The access to the storage that the reads of a transaction share.
+    */
+   private final class TransactionAccess
+   {
+      private final StorageAccess access = cache.startStorageAccess();
+
+      /**
+       * The transaction, and its reads in progress: another thread may complete it during one of them.
+       */
+      private int users = 1;
+
+      private synchronized StorageAccess startRead()
+      {
+         if (users == 0)
+         {
+            // the transaction has ended meanwhile
+            return cache.startStorageAccess();
+         }
+         users++;
+         AtomicBoolean ended = new AtomicBoolean();
+         return new StorageAccess()
+         {
+            @Override
+            public void end()
+            {
+               if (ended.compareAndSet(false, true))
+               {
+                  TransactionAccess.this.end();
+               }
+            }
+         };
+      }
+
+      private synchronized void end()
+      {
+         users--;
+         if (users == 0)
+         {
+            access.end();
+         }
+      }
+   }
+
+   /**
+    * @param end what to do once the transaction is completed, with its status
+    */
+   private static void endAfter(Transaction transaction, IntConsumer end) throws RollbackException, SystemException
+   {
+      transaction.registerSynchronization(new Synchronization()
+      {
+         public void beforeCompletion()
+         {
+            // Nothing to do until the transaction has ended
+         }
+
+         public void afterCompletion(int status)
+         {
+            end.accept(status);
+         }
+      });
+   }
+
    private void doSave(final ItemStateChangesLog changesLog, TransactionableResourceManager txResourceManager)
       throws RepositoryException
    {
@@ -1055,12 +1195,34 @@ public class CacheableWorkspaceDataManager extends WorkspacePersistentDataManage
       
       ChangesLogWrapper logWrapper = new ChangesLogWrapper(changesLog);
 
+      StorageAccess access = cache.startStorageAccess();
+      boolean endsWithTx = false;
+      try
+      {
+         endsWithTx = doSave(logWrapper, access, txResourceManager);
+      }
+      finally
+      {
+         if (!endsWithTx)
+         {
+            access.end();
+         }
+      }
+   }
+
+   /**
+    * @return whether the save ends later, with the global transaction
+    */
+   private boolean doSave(ChangesLogWrapper logWrapper, StorageAccess access,
+      TransactionableResourceManager txResourceManager) throws RepositoryException
+   {
       if (isTxAware())
       {
          if (txResourceManager != null && txResourceManager.isGlobalTxActive())
          {
             super.save(logWrapper, txResourceManager);
-            registerListener(logWrapper, txResourceManager);
+            registerListener(logWrapper, access, txResourceManager);
+            return true;
          }
          else
          {
@@ -1080,6 +1242,7 @@ public class CacheableWorkspaceDataManager extends WorkspacePersistentDataManage
                throw new RepositoryException("Could not save the changes", e);
             }
             doCommit();
+            access.committed(logWrapper.getChangesLog());
             // notify listeners after storage commit
             notifySaveItems(logWrapper.getChangesLog(), false);
          }
@@ -1088,10 +1251,12 @@ public class CacheableWorkspaceDataManager extends WorkspacePersistentDataManage
       {
          // save normally 
          super.save(logWrapper, txResourceManager);
+         access.committed(logWrapper.getChangesLog());
 
          // notify listeners after storage commit
          notifySaveItems(logWrapper.getChangesLog(), false);
       }
+      return false;
    }
 
    /**
@@ -1144,10 +1309,11 @@ public class CacheableWorkspaceDataManager extends WorkspacePersistentDataManage
    /**
     * This will allow to notify listeners that are not TxAware once the Tx is committed
     * @param logWrapper
+    * @param access the save, ended with the Tx
     * @throws RepositoryException if any error occurs
     */
-   private void registerListener(final ChangesLogWrapper logWrapper, TransactionableResourceManager txResourceManager)
-      throws RepositoryException
+   private void registerListener(final ChangesLogWrapper logWrapper, final StorageAccess access,
+      TransactionableResourceManager txResourceManager) throws RepositoryException
    {
       try
       {
@@ -1178,11 +1344,19 @@ public class CacheableWorkspaceDataManager extends WorkspacePersistentDataManage
             {
                if (status == Status.STATUS_COMMITTED)
                {
-                  // Since the tx is successfully committed we can call components non tx aware
+                  try
+                  {
+                     // Since the tx is successfully committed we can call components non tx aware
 
-                  // The listeners will need to be executed outside the current tx so we suspend
-                  // the current tx we can face enlistment issues on product like ISPN
-                  transactionManager.suspend();
+                     // The listeners will need to be executed outside the current tx so we suspend
+                     // the current tx we can face enlistment issues on product like ISPN
+                     transactionManager.suspend();
+                     access.committed(logWrapper.getChangesLog());
+                  }
+                  finally
+                  {
+                     access.end();
+                  }
 
                   notifySaveItems(logWrapper.getChangesLog(), false);
                   // Since the resume method could cause issue with some TM at this stage, we don't resume the tx
@@ -1191,6 +1365,13 @@ public class CacheableWorkspaceDataManager extends WorkspacePersistentDataManage
 
             public void onAbort() throws Exception
             {
+            }
+         });
+         // The listener is not called when another thread rolls the tx back, after a timeout
+         endAfter(transactionManager.getTransaction(), status -> {
+            if (status != Status.STATUS_COMMITTED)
+            {
+               access.end();
             }
          });
       }
@@ -2661,6 +2842,21 @@ public class CacheableWorkspaceDataManager extends WorkspacePersistentDataManage
                filterPermissions.add(node.getIdentifier());
             }
          }
+      }
+   }
+
+   /**
+    * {@inheritDoc}
+    */
+   @Override
+   public void onOwnACLsSaved(Collection<String> ownerIds, Collection<String> permissionsIds)
+   {
+      BloomFilter<String> filterOwner = this.filterOwner;
+      BloomFilter<String> filterPermissions = this.filterPermissions;
+      if (filterOwner != null && filterPermissions != null)
+      {
+         ownerIds.forEach(filterOwner::add);
+         permissionsIds.forEach(filterPermissions::add);
       }
    }
 

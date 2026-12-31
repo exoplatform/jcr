@@ -20,6 +20,7 @@ package org.exoplatform.services.jcr.impl.dataflow.persistent.infinispan;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import java.io.File;
@@ -77,6 +78,7 @@ import org.exoplatform.services.jcr.impl.core.query.ChangesFilterListsWrapper;
 import org.exoplatform.services.jcr.impl.core.query.lucene.ChangesHolder;
 import org.exoplatform.services.jcr.impl.core.query.lucene.FieldNames;
 import org.exoplatform.services.jcr.impl.core.query.lucene.SingletonTokenStream;
+import org.exoplatform.services.jcr.impl.dataflow.persistent.infinispan.CacheChangedACLs.ChangedACL;
 import org.exoplatform.services.jcr.infinispan.CacheKey;
 import org.infinispan.Cache;
 import org.infinispan.configuration.cache.CacheMode;
@@ -229,7 +231,8 @@ public class TestClusterCacheValues
                                               () -> new CacheRefsId("workspace", "node-id"),
                                               () -> new CacheNodesByPageId("workspace", "node-id"),
                                               () -> new CachePatternNodesId("workspace", "node-id"),
-                                              () -> new CachePatternPropsId("workspace", "node-id"));
+                                              () -> new CachePatternPropsId("workspace", "node-id"),
+                                              TestClusterCacheValues::changedACLs);
       for (Supplier<CacheKey> key : keys)
       {
          String value = "value of " + key.get().getClass().getSimpleName();
@@ -237,6 +240,22 @@ public class TestClusterCacheValues
          // A key the other node builds again from the same data finds the entry
          assertEquals(value, cache2.get(key.get()));
       }
+   }
+
+   @Test
+   public void testChangedNodesArriveInTheirKey()
+   {
+      cache1.put(changedACLs(), true);
+      CacheChangedACLs copy =
+         (CacheChangedACLs)cache2.keySet().stream().filter(CacheChangedACLs.class::isInstance).findFirst().get();
+      assertFalse(copy.isAdded());
+      assertEquals(changedACLs().getChanges(), copy.getChanges());
+   }
+
+   private static CacheChangedACLs changedACLs()
+   {
+      return new CacheChangedACLs("workspace", false, List.of(new ChangedACL("node-id", "[]:1[]node:1", true, false, true),
+                                                              new ChangedACL("added-id", null, false, true)));
    }
 
    @Test
