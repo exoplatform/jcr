@@ -1175,6 +1175,7 @@ public class CacheableWorkspaceDataManager extends WorkspacePersistentDataManage
       {
          public void beforeCompletion()
          {
+            // Nothing to do until the transaction has ended
          }
 
          public void afterCompletion(int status)

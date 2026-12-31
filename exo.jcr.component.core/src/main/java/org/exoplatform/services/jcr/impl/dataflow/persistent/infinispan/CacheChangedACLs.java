@@ -38,7 +38,7 @@ public class CacheChangedACLs extends CacheKey
     */
    private boolean added;
 
-   private List<ChangedACL> changes;
+   private transient List<ChangedACL> changes;
 
    public CacheChangedACLs()
    {

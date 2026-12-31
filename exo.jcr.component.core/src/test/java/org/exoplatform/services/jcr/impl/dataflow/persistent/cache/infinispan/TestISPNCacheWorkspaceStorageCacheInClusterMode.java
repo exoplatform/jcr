@@ -453,10 +453,12 @@ public class TestISPNCacheWorkspaceStorageCacheInClusterMode extends TestWorkspa
          {
             public void onCacheEntryAdded(ItemData data)
             {
+               // Only the saves of access lists are listened to
             }
 
             public void onCacheEntryUpdated(ItemData data)
             {
+               // Only the saves of access lists are listened to
             }
 
             @Override
@@ -896,11 +898,13 @@ public class TestISPNCacheWorkspaceStorageCacheInClusterMode extends TestWorkspa
       @Override
       public void addListener(TransactionableResourceManagerListener listener)
       {
+         // This transaction calls no listener
       }
 
       @Override
       public void putSharedObject(String key, Object value)
       {
+         // This transaction shares no object
       }
 
       @Override
@@ -1199,31 +1203,37 @@ public class TestISPNCacheWorkspaceStorageCacheInClusterMode extends TestWorkspa
             @Override
             public void add(NodeData data)
             {
+               // The test changes the stored nodes itself
             }
 
             @Override
             public void add(PropertyData data, ChangedSizeHandler sizeHandler)
             {
+               // The test changes the stored nodes itself
             }
 
             @Override
             public void update(NodeData data)
             {
+               // The test changes the stored nodes itself
             }
 
             @Override
             public void delete(NodeData data)
             {
+               // The test changes the stored nodes itself
             }
 
             @Override
             public void rename(NodeData data)
             {
+               // The test changes the stored nodes itself
             }
 
             @Override
             public void delete(PropertyData data, ChangedSizeHandler sizeHandler)
             {
+               // The test changes the stored nodes itself
             }
 
             @Override
@@ -1247,6 +1257,7 @@ public class TestISPNCacheWorkspaceStorageCacheInClusterMode extends TestWorkspa
             @Override
             public void rollback()
             {
+               // Nothing was written
             }
 
             @Override
