@@ -38,6 +38,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.RandomAccessFile;
 import java.io.Serializable;
+import java.nio.file.FileSystemException;
+import java.nio.file.NoSuchFileException;
 import java.util.*;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -78,6 +80,12 @@ public class IndexRecoveryImpl implements IndexRecovery, TopologyChangeListener
     * starts the limit again.
     */
    static final long PIECE_TIMEOUT = 60000;
+
+   /**
+    * What follows the name of the index folder in the name of a folder, beside
+    * it, which holds the state of the index for a copy.
+    */
+   static final String STATE_FOR_A_COPY = ".index-given-";
 
    /**
     * Why a node whose index is being built gives no copy of it.
@@ -283,25 +291,26 @@ public class IndexRecoveryImpl implements IndexRecovery, TopologyChangeListener
             throw new IllegalStateException(UNFINISHED_INDEX);
           }
           copiesBeingPrepared.incrementAndGet();
+          boolean counted = true;
           try {
-            flushBeforeCopy();
-            File indexesZipFile = File.createTempFile("jcr", "indexes");
-            boolean packed = false;
+            File state = fixStateOfTheIndex(indexDirectory);
+            if (state == null) {
+              // The live folder is packed, the copy stays counted until it is
+              flushBeforeCopy();
+              return pack(indexDirectory);
+            }
             try {
-              // The list of indexes first, right after the flush: an index added while the
-              // rest is packed isn't named by the copy, which would be refused for lacking it
-              DirectoryHelper.compressDirectory(indexDirectory, indexesZipFile, IndexInfos.DEFALUT_NAME);
-              indexesZipFiles.add(indexesZipFile);
-              packed = true;
-              return indexesZipFile.getName();
+              // The state is taken: the marks of the queue can be written while it is packed
+              copiesBeingPrepared.decrementAndGet();
+              counted = false;
+              return pack(state);
             } finally {
-              // No node knows its name to ask for its removal
-              if (!packed && !indexesZipFile.delete()) {
-                log.warn("The partial copy {} of the indexes can't be removed", indexesZipFile);
-              }
+              removeFolder(state);
             }
           } finally {
-            copiesBeingPrepared.decrementAndGet();
+            if (counted) {
+              copiesBeingPrepared.decrementAndGet();
+            }
           }
         }
       });
@@ -412,6 +421,108 @@ public class IndexRecoveryImpl implements IndexRecovery, TopologyChangeListener
       });
 
       rpcService.registerTopologyChangeListener(this);
+   }
+
+   /**
+    * Fixes the state of the index in a folder beside the index folder.
+    *
+    * @return that folder, or null when the live index folder is to be packed: this
+    *         node doesn't write the index, or its state can't be fixed beside it
+    */
+   private File fixStateOfTheIndex(File indexDirectory) throws IOException
+   {
+      if (!(searchManager.getHandler() instanceof SearchIndex searchIndex) || searchIndex.getIndex() == null)
+      {
+         return null;
+      }
+      File state = null;
+      boolean fixed = false;
+      try
+      {
+         state = java.nio.file.Files.createTempDirectory(indexDirectory.getAbsoluteFile().getParentFile().toPath(),
+                                                          indexDirectory.getName() + STATE_FOR_A_COPY)
+                                    .toFile();
+         fixed = searchIndex.getIndex().fixState(state);
+      }
+      catch (NoSuchFileException e)
+      {
+         // A file of the index is missing: a fault of the index, not of the file system
+         throw e;
+      }
+      catch (FileSystemException | UnsupportedOperationException e)
+      {
+         log.warn("The state of the index of the workspace {} can't be fixed beside it, its live folder is packed "
+                  + "for the copy: {}", searchManager.getWsId(), e.toString());
+      }
+      finally
+      {
+         if (!fixed && state != null)
+         {
+            removeFolder(state);
+         }
+      }
+      return fixed ? state : null;
+   }
+
+   /**
+    * Packs a folder holding an index into an archive of the temporary folder.
+    *
+    * @return the name of the archive
+    */
+   String pack(File folder) throws IOException
+   {
+      File indexesZipFile = File.createTempFile("jcr", "indexes");
+      boolean packed = false;
+      try
+      {
+         // The list of indexes first: in a live folder, an index added while the rest is
+         // packed isn't named by the copy, which would be refused for lacking it
+         DirectoryHelper.compressDirectory(folder, indexesZipFile, IndexInfos.DEFALUT_NAME);
+         indexesZipFiles.add(indexesZipFile);
+         packed = true;
+         return indexesZipFile.getName();
+      }
+      finally
+      {
+         // No node knows its name to ask for its removal
+         if (!packed && !indexesZipFile.delete())
+         {
+            log.warn("The partial copy {} of the indexes can't be removed", indexesZipFile);
+         }
+      }
+   }
+
+   /**
+    * Removes the folders holding the state of the index for a copy which a stop of
+    * the server left beside the index folder. To call once per start of the
+    * workspace, before a node can ask a copy: later, a copy being packed may hold
+    * one.
+    */
+   static void removeLeftStates(File indexDirectory)
+   {
+      File[] left = indexDirectory.getAbsoluteFile()
+                                  .getParentFile()
+                                  .listFiles((parent, name) -> name.startsWith(indexDirectory.getName() + STATE_FOR_A_COPY));
+      if (left != null)
+      {
+         for (File state : left)
+         {
+            removeFolder(state);
+         }
+      }
+   }
+
+   private static void removeFolder(File folder)
+   {
+      try
+      {
+         DirectoryHelper.removeDirectory(folder);
+      }
+      catch (IOException | RuntimeException e)
+      {
+         // a folder that can't be read fails at its listing: this never costs a start, nor a copy
+         log.warn("The folder {} of a copy of the indexes can't be removed", folder, e);
+      }
    }
 
    /**
@@ -596,7 +707,8 @@ public class IndexRecoveryImpl implements IndexRecovery, TopologyChangeListener
    @Override
    public boolean isPreparingACopy()
    {
-      return copiesBeingPrepared.get() > 0;
+      // switched off by a call, the index lacks the changes made meanwhile
+      return copiesBeingPrepared.get() > 0 || !isOnline;
    }
 
    /**
