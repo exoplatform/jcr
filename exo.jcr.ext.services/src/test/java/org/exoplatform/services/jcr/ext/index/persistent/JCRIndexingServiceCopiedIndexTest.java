@@ -40,6 +40,7 @@ import org.exoplatform.services.jcr.RepositoryService;
 import org.exoplatform.container.component.RequestLifeCycle;
 import org.exoplatform.services.jcr.ext.BaseStandaloneTest;
 import org.exoplatform.services.jcr.ext.index.persistent.api.JCRIndexingQueueDAO;
+import org.exoplatform.services.jcr.ext.index.persistent.api.JCRIndexingService;
 import org.exoplatform.services.jcr.ext.index.persistent.entity.JCRIndexQueueEntity;
 import org.exoplatform.services.jcr.ext.index.persistent.impl.JCRIndexingQueueDAOImpl;
 import org.exoplatform.services.jcr.ext.index.persistent.impl.JCRIndexingServiceImpl;
@@ -65,6 +66,8 @@ public class JCRIndexingServiceCopiedIndexTest extends BaseStandaloneTest {
 
   private File                    indexDirectory;
 
+  private File                    systemIndexDirectory;
+
   @Override
   public void setUp() throws Exception {
     super.setUp();
@@ -75,6 +78,7 @@ public class JCRIndexingServiceCopiedIndexTest extends BaseStandaloneTest {
     copiedWorkspace = "copied-" + suffix;
     keptWorkspace = "kept-" + suffix;
     indexDirectory = Files.createTempDirectory("copied-index").toFile();
+    systemIndexDirectory = Files.createTempDirectory("copied-system-index").toFile();
     RequestLifeCycle.begin(container);
     // The marker's id depends on every operation of the queue
     indexingQueueDAO.deleteAll();
@@ -86,10 +90,12 @@ public class JCRIndexingServiceCopiedIndexTest extends BaseStandaloneTest {
     indexingQueueDAO.deleteAll();
     RequestLifeCycle.end();
     Files.deleteIfExists(pendingMarkerFile().toPath());
-    for (File file : indexDirectory.listFiles()) {
-      Files.delete(file.toPath());
+    for (File directory : new File[] { indexDirectory, systemIndexDirectory }) {
+      for (File file : directory.listFiles()) {
+        Files.delete(file.toPath());
+      }
+      Files.delete(directory.toPath());
     }
-    Files.delete(indexDirectory.toPath());
     super.tearDown();
   }
 
@@ -119,9 +125,60 @@ public class JCRIndexingServiceCopiedIndexTest extends BaseStandaloneTest {
     JCRIndexQueueEntity parentChangeAppliedByBoth = operation(copiedWorkspace, true, COORDINATOR, THIS_NODE);
     copiedMarker(parentChangeAppliedByBoth.getId(), COORDINATOR);
 
-    jcrIndexingService.registerWorkspaceIndex(copiedWorkspace, indexDirectory.getAbsolutePath(), () -> false);
+    jcrIndexingService.registerWorkspaceIndex(copiedWorkspace + JCRIndexingService.SYSTEM_INDEX_SUFFIX,
+                                              indexDirectory.getAbsolutePath(),
+                                              () -> false);
 
     assertEquals(Set.of(ownParentChange.getId()), notAppliedByThisNode(copiedWorkspace));
+  }
+
+  public void testACopiedWorkspaceIndexLeavesTheMarksOfTheKeptSystemIndex() throws Exception {
+    SavedOperations saved = savedOperations();
+    copiedMarker(indexDirectory, saved.coordinatorsParent().getId(), COORDINATOR);
+    keptMarker(systemIndexDirectory, saved.coordinatorsParent().getId());
+
+    registerBothIndexes();
+
+    // The kept system index still lacks the coordinator's parent change
+    assertEquals(Set.of(saved.own().getId(), saved.coordinatorsParent().getId()), notAppliedByThisNode(copiedWorkspace));
+  }
+
+  public void testACopiedSystemIndexTakesItsMarksBesideTheKeptWorkspaceIndex() throws Exception {
+    SavedOperations saved = savedOperations();
+    // Queued by another repository's system workspace, whose index this node kept
+    operation(keptWorkspace, true, THIS_NODE);
+    keptMarker(indexDirectory, saved.coordinatorsParent().getId());
+    copiedMarker(systemIndexDirectory, saved.coordinatorsParent().getId(), COORDINATOR);
+
+    registerBothIndexes();
+
+    assertEquals(Set.of(saved.ownParent().getId(), saved.coordinators().getId()), notAppliedByThisNode(copiedWorkspace));
+    assertTrue(notAppliedByThisNode(keptWorkspace).isEmpty());
+  }
+
+  public void testEachCopiedIndexTakesTheMarksOfItsOwnMarker() throws Exception {
+    SavedOperations saved = savedOperations();
+    copiedMarker(indexDirectory, saved.coordinatorsParent().getId(), COORDINATOR);
+    // The system index was copied from a server which held less
+    copiedMarker(systemIndexDirectory, saved.coordinators().getId(), COORDINATOR);
+
+    registerBothIndexes();
+
+    assertEquals(Set.of(saved.own().getId(), saved.ownParent().getId(), saved.coordinatorsParent().getId()),
+                 notAppliedByThisNode(copiedWorkspace));
+  }
+
+  public void testTwoKeptIndexesKeepTheirMarksAndBothCarryThisNodesMarker() throws Exception {
+    SavedOperations saved = savedOperations();
+    // The system index of a former version has no marker yet
+    keptMarker(indexDirectory, saved.coordinatorsParent().getId());
+
+    registerBothIndexes();
+
+    assertEquals(Set.of(saved.coordinators().getId(), saved.coordinatorsParent().getId()),
+                 notAppliedByThisNode(copiedWorkspace));
+    File systemMarker = new File(systemIndexDirectory, JCRIndexingServiceImpl.WORKSPACE_LAST_OPERATION_FILE_NAME);
+    assertEquals(THIS_NODE, Files.readString(systemMarker.toPath(), StandardCharsets.UTF_8).split(";")[1]);
   }
 
   public void testACopiedIndexGetsBackTheOperationsQueuedShortlyBeforeItsMarker() throws Exception {
@@ -288,6 +345,28 @@ public class JCRIndexingServiceCopiedIndexTest extends BaseStandaloneTest {
                     .startsWith((notApplied.getId() - 1) + ";" + THIS_NODE + ";"));
   }
 
+  /** One change and one parent change of each node, as the system workspace queues them */
+  private record SavedOperations(JCRIndexQueueEntity own,
+                                 JCRIndexQueueEntity ownParent,
+                                 JCRIndexQueueEntity coordinators,
+                                 JCRIndexQueueEntity coordinatorsParent) {
+  }
+
+  private SavedOperations savedOperations() {
+    return new SavedOperations(operation(copiedWorkspace, false, THIS_NODE),
+                               operation(copiedWorkspace, true, THIS_NODE),
+                               operation(copiedWorkspace, false, COORDINATOR),
+                               operation(copiedWorkspace, true, COORDINATOR));
+  }
+
+  // In the filter's order
+  private void registerBothIndexes() {
+    jcrIndexingService.registerWorkspaceIndex(copiedWorkspace + JCRIndexingService.SYSTEM_INDEX_SUFFIX,
+                                              systemIndexDirectory.getAbsolutePath(),
+                                              () -> false);
+    jcrIndexingService.registerWorkspaceIndex(copiedWorkspace, indexDirectory.getAbsolutePath(), () -> false);
+  }
+
   private String notBlankLastOperation() {
     jcrIndexingService.persistLastOperationId();
     return jcrIndexingService.getLastExecutedOperation();
@@ -349,8 +428,19 @@ public class JCRIndexingServiceCopiedIndexTest extends BaseStandaloneTest {
    * queued
    */
   private void copiedMarker(long lastOperationId, String clusterNode) throws Exception {
+    copiedMarker(indexDirectory, lastOperationId, clusterNode);
+  }
+
+  private void copiedMarker(File directory, long lastOperationId, String clusterNode) throws Exception {
     long writtenLater = System.currentTimeMillis() + 2 * JCRIndexingServiceImpl.IN_FLIGHT_OPERATION_MARGIN;
-    marker(lastOperationId + ";" + clusterNode + ";" + writtenLater);
+    Files.writeString(new File(directory, JCRIndexingServiceImpl.WORKSPACE_LAST_OPERATION_FILE_NAME).toPath(),
+                      lastOperationId + ";" + clusterNode + ";" + writtenLater,
+                      StandardCharsets.UTF_8);
+  }
+
+  // The marker this node wrote itself
+  private void keptMarker(File directory, long lastOperationId) throws Exception {
+    copiedMarker(directory, lastOperationId, THIS_NODE);
   }
 
   private File pendingMarkerFile() {

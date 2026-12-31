@@ -26,6 +26,13 @@ import org.exoplatform.services.jcr.impl.core.query.QueryHandler;
 public interface JCRIndexingService {
 
   /**
+   * Ends the name a system index, which holds the parent changes, is registered
+   * under: its repository's system workspace, which alone queues them, followed
+   * by this
+   */
+  String SYSTEM_INDEX_SUFFIX = "/jcr:system";
+
+  /**
    * 1/ Read from Queue <br>
    * 2/ Index in JCR <br>
    * 3/ Update Queue to mark operation as executed for this node
@@ -66,13 +73,15 @@ public interface JCRIndexingService {
   void init(QueryHandler handler, QueryHandlerEntry config);
 
   /**
-   * Called once a workspace's index is ready at startup. When the index was
-   * copied from another cluster node, the queue operations of the workspace are
-   * marked as that copy holds them, so that this node applies what the copy
-   * lacks.
+   * Called once a workspace's index, or the system index, is ready at startup.
+   * When the index was copied from another cluster node, the queue operations
+   * it holds are marked as that copy holds them, so that this node applies what
+   * the copy lacks: a workspace's index holds its workspace's own changes, a
+   * system index the parent changes its repository's system workspace queued.
    *
    * @param workspaceId the workspace of the index, as its queue operations name
-   *          it
+   *          it; the system workspace's followed by {@link #SYSTEM_INDEX_SUFFIX}
+   *          for the system index
    * @param indexDirectory the index's directory
    * @param preparingACopy true while this node prepares a copy of the index for
    *          another node, or has its index switched off by a call: the index's

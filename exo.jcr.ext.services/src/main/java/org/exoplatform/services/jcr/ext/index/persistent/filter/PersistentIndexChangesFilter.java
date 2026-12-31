@@ -45,6 +45,13 @@ public class PersistentIndexChangesFilter extends DefaultChangesFilter implement
     this.jcrIndexingQueueService.init(handler, config);
 
     super.init();
+    // The system index is copied on its own: it takes its own marks
+    if (!keepsTheQueueMarks(parentHandler)) {
+      this.jcrIndexingQueueService.registerWorkspaceIndex(parentSearchManager.getWsId()
+          + JCRIndexingService.SYSTEM_INDEX_SUFFIX,
+                                                          parentHandler.getContext().getIndexDirectory(),
+                                                          preparingACopy(parentHandler));
+    }
     if (!keepsTheQueueMarks(handler)) {
       // The index is ready, and may have been copied from another cluster node
       this.jcrIndexingQueueService.registerWorkspaceIndex(searchManager.getWsId(),

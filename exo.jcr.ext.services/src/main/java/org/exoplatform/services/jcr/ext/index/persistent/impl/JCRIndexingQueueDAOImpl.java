@@ -22,6 +22,7 @@ import java.util.List;
 import org.exoplatform.commons.api.persistence.ExoTransactional;
 import org.exoplatform.commons.persistence.impl.GenericDAOJPAImpl;
 import org.exoplatform.services.jcr.ext.index.persistent.api.JCRIndexingQueueDAO;
+import org.exoplatform.services.jcr.ext.index.persistent.api.JCRIndexingService;
 import org.exoplatform.services.jcr.ext.index.persistent.entity.JCRIndexQueueEntity;
 
 public class JCRIndexingQueueDAOImpl extends GenericDAOJPAImpl<JCRIndexQueueEntity, Long> implements JCRIndexingQueueDAO {
@@ -67,7 +68,8 @@ public class JCRIndexingQueueDAOImpl extends GenericDAOJPAImpl<JCRIndexQueueEnti
                                                                                  int limit) {
     return getEntityManager().createNamedQuery("JCRIndexingQueue.findOperationsOfWorkspaceExecutedByClusterNode",
                                                JCRIndexQueueEntity.class)
-                             .setParameter("workspace", workspace)
+                             .setParameter("workspace", workspaceOf(workspace))
+                             .setParameter("parentChange", isSystemIndex(workspace))
                              .setParameter(CLUSTER_NODE_NAME, clusterNodeName)
                              .setMaxResults(limit)
                              .getResultList();
@@ -108,7 +110,8 @@ public class JCRIndexingQueueDAOImpl extends GenericDAOJPAImpl<JCRIndexQueueEnti
                                                                                         int limit) {
     return getEntityManager().createNamedQuery("JCRIndexingQueue.findOperationsOfWorkspaceExecutedByAnotherClusterNodeUpToAnID",
                                                JCRIndexQueueEntity.class)
-                             .setParameter("workspace", workspace)
+                             .setParameter("workspace", workspaceOf(workspace))
+                             .setParameter("parentChange", isSystemIndex(workspace))
                              .setParameter("lastExecutedId", lastExecutedId)
                              .setParameter("otherClusterNodeName", otherClusterNodeName)
                              .setParameter("queuedBefore", queuedBefore)
@@ -125,4 +128,12 @@ public class JCRIndexingQueueDAOImpl extends GenericDAOJPAImpl<JCRIndexQueueEnti
                       .executeUpdate();
   }
 
+  // A system index is named after the system workspace, which queues its changes
+  private static String workspaceOf(String index) {
+    return isSystemIndex(index) ? index.substring(0, index.length() - JCRIndexingService.SYSTEM_INDEX_SUFFIX.length()) : index;
+  }
+
+  private static boolean isSystemIndex(String index) {
+    return index.endsWith(JCRIndexingService.SYSTEM_INDEX_SUFFIX);
+  }
 }
