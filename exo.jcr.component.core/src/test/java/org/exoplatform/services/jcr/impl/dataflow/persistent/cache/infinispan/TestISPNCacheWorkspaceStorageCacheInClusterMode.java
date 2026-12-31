@@ -385,7 +385,7 @@ public class TestISPNCacheWorkspaceStorageCacheInClusterMode extends TestWorkspa
    /**
     * Saves add files below a changed folder, on one server then on the other, each one begun before the former one is
     * committed, and the first one before the change. The first one sends the change again, the others do not: the pass
-    * that follows each of them lets the file be cached on both servers.
+    * that follows each of them, except the first one, lets the file be cached on both servers.
     */
    public void testFolderChangedBeforeSavesThatOverlap() throws Exception
    {
