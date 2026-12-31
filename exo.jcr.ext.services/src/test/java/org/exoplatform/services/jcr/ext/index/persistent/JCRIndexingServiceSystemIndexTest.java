@@ -222,7 +222,7 @@ public class JCRIndexingServiceSystemIndexTest extends BaseStandaloneTest {
     return operations.stream().map(JCRIndexQueueEntity::getJcrUUID).collect(Collectors.toSet());
   }
 
-  private String identifierOf(Node node) throws RepositoryException {
+  private String identifierOf(Node node) {
     return ((NodeImpl) node).getInternalIdentifier();
   }
 
