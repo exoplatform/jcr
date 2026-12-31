@@ -74,7 +74,8 @@ public interface RPCService
    /**
     * Executes a command on the coordinator only. This method is equivalent to the other method of the
     * same type but with the default timeout. The command must be registered first otherwise an 
-    * {@link RPCException} will be thrown.
+    * {@link RPCException} will be thrown. When failover is allowed, a synchronous call is sent again to a coordinator which
+    * has not registered the command yet, during the retry timeout: about every second or as soon as the coordinator changes.
     *
     * @param command The command to execute on the coordinator node
     * @param synchronous if true, sets group request mode to org.jgroups.blocks.GroupRequest#GET_ALL,
@@ -91,7 +92,8 @@ public interface RPCService
 
    /**
     * Executes a command synchronously on the coordinator only. The command must be registered first otherwise an 
-    * {@link RPCException} will be thrown.
+    * {@link RPCException} will be thrown. When failover is allowed, a coordinator which has not registered the command
+    * yet is asked again during the retry timeout, about every second or as soon as the coordinator changes.
     *
     * @param command The command to execute on the coordinator node
     * @param timeout a timeout after which to throw a replication exception.

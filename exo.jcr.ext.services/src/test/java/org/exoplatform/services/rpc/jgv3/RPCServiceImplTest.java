@@ -20,26 +20,38 @@ package org.exoplatform.services.rpc.jgv3;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 import java.io.IOException;
 import java.io.Serializable;
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import javax.jcr.RepositoryException;
 
 import org.jgroups.Address;
 import org.jgroups.BytesMessage;
+import org.jgroups.Message;
+import org.jgroups.util.RspList;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -55,7 +67,7 @@ import org.exoplatform.services.rpc.RemoteCommand;
 import org.exoplatform.services.rpc.impl.AbstractRPCService.MessageBody;
 
 /**
- * Two nodes in one JVM, each on the shipped JCR TCP stack bound to its own port: the commands, their results and
+ * The nodes of a cluster in one JVM, each on the shipped JCR TCP stack bound to its own port: the commands, their results and
  * their failures cross the wire as they do between the nodes of a cluster.
  */
 public class RPCServiceImplTest
@@ -70,6 +82,8 @@ public class RPCServiceImplTest
 
    private final List<Node> nodes = new ArrayList<>();
 
+   private int[] ports;
+
    private Node node1;
 
    private Node node2;
@@ -77,7 +91,7 @@ public class RPCServiceImplTest
    @Before
    public void setUp() throws Exception
    {
-      int[] ports = freePorts(2);
+      ports = freePorts(2);
       node1 = new Node("node1", ports[0], ports);
       node2 = new Node("node2", ports[1], ports);
    }
@@ -205,16 +219,306 @@ public class RPCServiceImplTest
                         (byte[])marshaller.objectFromByteBuffer((byte[])reply));
    }
 
+   @Test(timeout = 60000)
+   public void testCommandTheCoordinatorRegistersAfterTheCallIsAnswered() throws Exception
+   {
+      askingNodeWith(valueParam("retry-timeout", "30000"));
+      RemoteCommand late = node2.register("late", (node, args) -> node + ":" + args[0]);
+      startNodes();
+      ExecutorService caller = Executors.newSingleThreadExecutor();
+      try
+      {
+         Future<Object> reply = caller.submit(() -> node2.executeCommandOnCoordinator(late, true, "arg"));
+         awaitRequests(node1, 1);
+         node1.register("late", (node, args) -> node + ":" + args[0]);
+
+         assertEquals("node1:arg", reply.get(20, TimeUnit.SECONDS));
+      }
+      finally
+      {
+         caller.shutdownNow();
+      }
+   }
+
+   @Test(timeout = 60000)
+   public void testCommandTheCoordinatorNeverRegistersIsRefusedAfterTheRetryTimeout() throws Exception
+   {
+      askingNodeWith(valueParam("retry-timeout", "3000"));
+      RemoteCommand missing = node2.register("missing", (node, args) -> "done by " + node);
+      startNodes();
+
+      long start = System.nanoTime();
+      try
+      {
+         node2.executeCommandOnCoordinator(missing, true);
+         fail("The coordinator has not registered the command");
+      }
+      catch (RPCException e)
+      {
+         assertEquals("Command missing unkown, please register your command first", e.getMessage());
+      }
+      long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+
+      assertTrue("Refused after " + elapsed + " ms", elapsed >= 3000);
+      // Asked again about every second
+      int requests = node1.requests.get();
+      assertTrue("Asked " + requests + " times", requests >= 3 && requests <= 6);
+   }
+
+   @Test(timeout = 60000)
+   public void testUnknownCommandIsRefusedAtOnceWithoutFailover() throws Exception
+   {
+      askingNodeWith(valueParam("allow-failover", "false"), valueParam("retry-timeout", "30000"));
+      RemoteCommand missing = node2.register("missing", (node, args) -> "done by " + node);
+      startNodes();
+
+      try
+      {
+         node2.executeCommandOnCoordinator(missing, true);
+         fail("The coordinator has not registered the command");
+      }
+      catch (RPCException e)
+      {
+         assertEquals("Command missing unkown, please register your command first", e.getMessage());
+         assertEquals(1, node1.requests.get());
+      }
+   }
+
+   @Test(timeout = 60000)
+   public void testTheFailureTheCommandThrowsIsNotAskedAgain() throws Exception
+   {
+      askingNodeWith(valueParam("retry-timeout", "3000"));
+      AtomicInteger executions = new AtomicInteger();
+      Body failing = (node, args) -> {
+         executions.incrementAndGet();
+         throw new RPCException("Refused by " + node);
+      };
+      RemoteCommand command = node2.register("failing", failing);
+      node1.register("failing", failing);
+      startNodes();
+
+      try
+      {
+         node2.executeCommandOnCoordinator(command, true);
+         fail("The command throws");
+      }
+      catch (RPCException e)
+      {
+         assertEquals("Cannot execute the command failing", e.getMessage());
+         assertEquals("Refused by node1", e.getCause().getMessage());
+      }
+      assertEquals(1, executions.get());
+   }
+
+   @Test(timeout = 60000)
+   public void testAnInterruptedWaitEndsWithTheRefusalAndKeepsTheInterrupt() throws Exception
+   {
+      askingNodeWith(valueParam("retry-timeout", "30000"));
+      RemoteCommand missing = node2.register("missing", (node, args) -> "done by " + node);
+      startNodes();
+      AtomicReference<RPCException> failure = new AtomicReference<>();
+      AtomicBoolean interrupted = new AtomicBoolean();
+      Thread caller = new Thread(() -> {
+         try
+         {
+            node2.executeCommandOnCoordinator(missing, true);
+         }
+         catch (RPCException e)
+         {
+            failure.set(e);
+         }
+         interrupted.set(Thread.currentThread().isInterrupted());
+      });
+
+      caller.start();
+      // An interrupt that comes before the wait ends it as soon as it starts
+      awaitReplies(node2, 1);
+      caller.interrupt();
+      caller.join(10000);
+
+      assertFalse("Still asking", caller.isAlive());
+      assertEquals("Command missing unkown, please register your command first", failure.get().getMessage());
+      assertTrue(interrupted.get());
+   }
+
+   @Test(timeout = 60000)
+   public void testTheNewCoordinatorIsAskedWhenTheCoordinatorLeavesDuringTheWait() throws Exception
+   {
+      askingNodeWith(valueParam("retry-timeout", "30000"));
+      // Longer than the test waits: only the departure of the coordinator ends the pause in time
+      node2.retryPause = 30000;
+      RemoteCommand late = node2.register("late", (node, args) -> "done by " + node);
+      startNodes();
+      ExecutorService caller = Executors.newSingleThreadExecutor();
+      try
+      {
+         Future<Object> reply = caller.submit(() -> node2.executeCommandOnCoordinator(late, true));
+         awaitReplies(node2, 1);
+         node1.stop();
+
+         // The asking node is now the coordinator
+         assertEquals("done by node2", reply.get(15, TimeUnit.SECONDS));
+      }
+      finally
+      {
+         caller.shutdownNow();
+      }
+   }
+
+   @Test(timeout = 60000)
+   public void testTheNewCoordinatorIsAskedAgainUntilItRegistersTheCommand() throws Exception
+   {
+      int[] threePorts = freePorts(3);
+      node1 = new Node("node1", threePorts[0], threePorts);
+      node2 = new Node("node2", threePorts[1], threePorts);
+      Node node3 = new Node("node3", threePorts[2], threePorts, valueParam("retry-timeout", "30000"));
+      RemoteCommand late = node3.register("late", (node, args) -> "done by " + node);
+      startNodes(node1, node2, node3);
+      ExecutorService caller = Executors.newSingleThreadExecutor();
+      try
+      {
+         Future<Object> reply = caller.submit(() -> node3.executeCommandOnCoordinator(late, true));
+         awaitReplies(node3, 1);
+         node1.stop();
+         // The second node is now the coordinator, and refuses the command too
+         awaitRequests(node2, 1);
+         node2.register("late", (node, args) -> "done by " + node);
+
+         assertEquals("done by node2", reply.get(20, TimeUnit.SECONDS));
+      }
+      finally
+      {
+         caller.shutdownNow();
+      }
+   }
+
+   @Test(timeout = 60000)
+   public void testTheNewCoordinatorIsAskedWhenTheFormerOneStays() throws Exception
+   {
+      int[] threePorts = freePorts(3);
+      node1 = new Node("node1", threePorts[0], threePorts);
+      node2 = new Node("node2", threePorts[1], threePorts);
+      Node node3 = new Node("node3", threePorts[2], threePorts);
+      RemoteCommand late = node3.register("late", (node, args) -> "done by " + node);
+      node2.register("late", (node, args) -> "done by " + node);
+      startNodes(node1, node2, node3);
+      ExecutorService caller = Executors.newSingleThreadExecutor();
+      try
+      {
+         Future<Object> reply = caller.submit(() -> node3.executeCommandOnCoordinator(late, true));
+         awaitReplies(node3, 1);
+         // As once two parts of a cluster are merged: another node is the coordinator, and the former one is still there
+         node3.follow(node2);
+
+         assertEquals("done by node2", reply.get(15, TimeUnit.SECONDS));
+      }
+      finally
+      {
+         caller.shutdownNow();
+      }
+   }
+
+   @Test(timeout = 60000)
+   public void testAResultThatRefusesAnotherCommandIsNotAskedAgain() throws Exception
+   {
+      askingNodeWith(valueParam("retry-timeout", "3000"));
+      AtomicInteger executions = new AtomicInteger();
+      Body refusing = (node, args) -> {
+         executions.incrementAndGet();
+         return new RPCException("Command other unkown, please register your command first");
+      };
+      RemoteCommand command = node2.register("command", refusing);
+      node1.register("command", refusing);
+      startNodes();
+
+      try
+      {
+         node2.executeCommandOnCoordinator(command, true);
+         fail("The command gives a failure");
+      }
+      catch (RPCException e)
+      {
+         assertEquals("Command other unkown, please register your command first", e.getMessage());
+      }
+      assertEquals(1, executions.get());
+   }
+
+   @Test(timeout = 60000)
+   public void testTheNewCoordinatorGetsTheSameCallWhenTheCoordinatorLeavesDuringTheCommand() throws Exception
+   {
+      askingNodeWith(valueParam("retry-timeout", "30000"));
+      CountDownLatch received = new CountDownLatch(1);
+      CountDownLatch held = new CountDownLatch(1);
+      node1.register("held", (node, args) -> {
+         received.countDown();
+         held.await();
+         return "done by " + node;
+      });
+      RemoteCommand command = node2.register("held", (node, args) -> node + ":" + Arrays.toString(args));
+      startNodes();
+      ExecutorService caller = Executors.newSingleThreadExecutor();
+      try
+      {
+         Future<Object> reply = caller.submit(() -> node2.executeCommandOnCoordinator(command, 25000L, "first", "second"));
+         assertTrue("The coordinator has not received the command", received.await(10, TimeUnit.SECONDS));
+         node1.stop();
+
+         // The asking node is now the coordinator
+         assertEquals("node2:[first, second]", reply.get(20, TimeUnit.SECONDS));
+         assertEquals(List.of(25000L, 25000L), node2.timeouts);
+      }
+      finally
+      {
+         held.countDown();
+         caller.shutdownNow();
+      }
+   }
+
    private void startNodes() throws InterruptedException
    {
-      node1.startNode();
-      node2.startNode();
-      for (int i = 0; i < 100 && (node1.memberCount() < 2 || node2.memberCount() < 2); i++)
+      startNodes(node1, node2);
+   }
+
+   private static void startNodes(Node... cluster) throws InterruptedException
+   {
+      for (Node node : cluster)
       {
-         Thread.sleep(100);
+         node.startNode();
       }
-      assertEquals(2, node1.memberCount());
-      assertEquals(2, node2.memberCount());
+      for (Node node : cluster)
+      {
+         for (int i = 0; i < 100 && node.memberCount() < cluster.length; i++)
+         {
+            Thread.sleep(100);
+         }
+         assertEquals(cluster.length, node.memberCount());
+      }
+   }
+
+   /**
+    * Gives the second node, the one that asks, parameters of its own: before the nodes start.
+    */
+   private void askingNodeWith(ValueParam... extraParams)
+   {
+      node2 = new Node("node2", ports[1], ports, extraParams);
+   }
+
+   private static void awaitRequests(Node node, int count) throws InterruptedException
+   {
+      for (int i = 0; i < 200 && node.requests.get() < count; i++)
+      {
+         Thread.sleep(50);
+      }
+      assertTrue("Received " + node.requests.get() + " requests", node.requests.get() >= count);
+   }
+
+   private static void awaitReplies(Node node, int count) throws InterruptedException
+   {
+      for (int i = 0; i < 200 && node.timeouts.size() < count; i++)
+      {
+         Thread.sleep(50);
+      }
+      assertTrue("Got the replies of " + node.timeouts.size() + " requests", node.timeouts.size() >= count);
    }
 
    private void setProperty(String name, String value)
@@ -262,10 +566,46 @@ public class RPCServiceImplTest
    {
       private final String name;
 
-      private Node(String name, int port, int[] ports)
+      /**
+       * The requests the node has answered
+       */
+      private final AtomicInteger requests = new AtomicInteger();
+
+      /**
+       * The timeouts of the requests the node has sent, each added once the replies are there
+       */
+      private final List<Long> timeouts = new CopyOnWriteArrayList<>();
+
+      private volatile long retryPause = super.getUnknownCommandRetryPause();
+
+      private Node(String name, int port, int[] ports, ValueParam... extraParams)
       {
-         super(new ExoContainerContext(null, "portal"), stackParameters(name, port, ports), new ConfigurationManagerImpl());
+         super(new ExoContainerContext(null, "portal"), stackParameters(name, port, ports, extraParams),
+               new ConfigurationManagerImpl());
          this.name = name;
+      }
+
+      @Override
+      public Object handle(Message msg) throws Exception
+      {
+         Object reply = super.handle(msg);
+         requests.incrementAndGet();
+         return reply;
+      }
+
+      @Override
+      protected RspList<Object> castMessage(List<Address> dests, Message msg, boolean synchronous, long timeout)
+         throws Exception
+      {
+         RspList<Object> replies = super.castMessage(dests, msg, synchronous, timeout);
+         timeouts.add(timeout);
+         return replies;
+      }
+
+      @Override
+      protected long getUnknownCommandRetryPause()
+      {
+         return retryPause;
       }
 
       private RemoteCommand register(String id, Body body)
@@ -284,6 +624,11 @@ public class RPCServiceImplTest
          });
       }
 
+      private void follow(Node newCoordinator)
+      {
+         coordinator = newCoordinator.getLocalAddress();
+      }
+
       private void startNode()
       {
          setProperty(NODE_NAME, name);
@@ -298,7 +643,7 @@ public class RPCServiceImplTest
       }
    }
 
-   private InitParams stackParameters(String name, int port, int[] ports)
+   private InitParams stackParameters(String name, int port, int[] ports, ValueParam... extraParams)
    {
       StringBuilder hosts = new StringBuilder();
       for (int peer : ports)
@@ -312,6 +657,10 @@ public class RPCServiceImplTest
       params.addParameter(valueParam("jgroups-configuration", STACK));
       params.addParameter(valueParam("jgroups-cluster-name", "RPCServiceImplTest"));
       params.addParameter(valueParam("jgroups-default-timeout", "10000"));
+      for (ValueParam param : extraParams)
+      {
+         params.addParameter(param);
+      }
       return params;
    }
 
