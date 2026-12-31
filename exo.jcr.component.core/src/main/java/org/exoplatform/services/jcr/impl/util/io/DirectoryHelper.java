@@ -215,6 +215,41 @@ public class DirectoryHelper
    }
 
    /**
+    * Compresses a folder, writing the given file first: it is read before the
+    * folder is listed, so its content in the archive is never newer than that
+    * listing.
+    *
+    * @param rootPath the folder to compress
+    * @param dstZipPath the archive to write
+    * @param firstName the name of the file of the folder to write first, if the folder holds it
+    * @throws IOException if any exception occurred, an empty folder included
+    */
+   public static void compressDirectory(File rootPath, File dstZipPath, String firstName) throws IOException
+   {
+      try (ZipOutputStream zip = new ZipOutputStream(new FileOutputStream(dstZipPath)))
+      {
+         File first = new File(rootPath, firstName);
+         boolean written = first.isFile();
+         if (written)
+         {
+            compressDirectory("", first, zip);
+         }
+         String[] files = rootPath.list();
+         if (files == null || files.length == 0)
+         {
+            throw new ZipException("ZIP file must have at least one entry");
+         }
+         for (String file : files)
+         {
+            if (!written || !file.equals(firstName))
+            {
+               compressDirectory("", new File(rootPath, file), zip);
+            }
+         }
+      }
+   }
+
+   /**
     * Compress files and directories. 
     */
    private static void compressDirectory(String relativePath, File srcPath, ZipOutputStream zip) throws IOException

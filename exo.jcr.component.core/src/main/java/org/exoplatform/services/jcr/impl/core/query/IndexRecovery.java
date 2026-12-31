@@ -85,6 +85,17 @@ public interface IndexRecovery
    public boolean checkIndexReady() throws RepositoryException;
 
    /**
+    * Same question, with a limit on the wait for each answer.
+    *
+    * @param timeout how long one request to a coordinator waits for its answer, in ms. The question can
+    *         last longer: a coordinator that hasn't registered the command yet is asked again, and a
+    *         change of coordinator starts the limit again
+    * @return true if the index can be retrieved
+    * @throws RepositoryException if error occurs, no answer in time included
+    */
+   public boolean checkIndexReady(long timeout) throws RepositoryException;
+
+   /**
     * Frees resources associated with index recovery.
     */
    public void close();

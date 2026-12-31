@@ -24,7 +24,6 @@ import org.apache.lucene.index.MultiReader;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.index.TermDocs;
 import org.apache.lucene.store.Directory;
-import org.jboss.util.file.Files;
 
 import org.exoplatform.services.jcr.config.RepositoryConfigurationException;
 import org.exoplatform.services.jcr.dataflow.ItemDataConsumer;
@@ -41,10 +40,7 @@ import org.exoplatform.services.log.Log;
 
 import java.io.File;
 import java.io.FileNotFoundException;
-import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
 import java.security.PrivilegedAction;
 import java.security.PrivilegedExceptionAction;
 import java.text.DecimalFormat;
@@ -343,6 +339,8 @@ public class MultiIndex implements IndexerIoModeListener, IndexUpdateMonitorList
    {
       modeHandler.addIndexerIoModeListener(this);
 
+      IndexCopyFromCoordinator.removeUnfinished(new File(handler.getContext().getIndexDirectory()));
+
       // this method is run in privileged mode internally
       // as of 1.5 deletable file is not used anymore
       removeDeletable();
@@ -359,7 +357,17 @@ public class MultiIndex implements IndexerIoModeListener, IndexUpdateMonitorList
          // written to disk.
          if (!directoryManager.hasDirectory(name))
          {
-            LOG.debug("index does not exist anymore: " + name);
+            if (modeHandler.getMode() == IndexerIoMode.READ_WRITE)
+            {
+               // Left in the list, the name would get every copy of this index refused,
+               // and the list of an index that is replaced would never be empty
+               LOG.warn("The index " + name + " that the list names isn't in the index folder, its name is removed");
+               indexNames.removeName(name);
+            }
+            else
+            {
+               LOG.debug("index does not exist anymore: " + name);
+            }
             // move on to next index
             continue;
          }
@@ -371,6 +379,8 @@ public class MultiIndex implements IndexerIoModeListener, IndexUpdateMonitorList
          index.setTermInfosIndexDivisor(handler.getTermInfosIndexDivisor());
          indexes.add(index);
       }
+      // Written at once: a copy of this index is made of its files
+      indexNames.write();
 
       // init volatile index
       resetVolatileIndex();
@@ -512,6 +522,10 @@ public class MultiIndex implements IndexerIoModeListener, IndexUpdateMonitorList
             {
                deleteIndex(persistentIndex);
             }
+            // The list of indexes stops naming them before their folders are removed: a
+            // server stopped on the way would else not start again. The next start removes
+            // the folders that are left
+            indexNames.write();
             attemptDelete();
          }
 
@@ -3853,46 +3867,8 @@ public class MultiIndex implements IndexerIoModeListener, IndexUpdateMonitorList
 
       try
       {
-         IndexRecovery indexRecovery = handler.getContext().getIndexRecovery();
-         // check if index not ready
-         if (!indexRecovery.checkIndexReady()) {
-            return false;
-         }
-
-         if(handler.getContext().isEnableRemoteCalls()) {
-           //Switch index offline
-           indexRecovery.setIndexOffline();
-         }
-         long start = System.currentTimeMillis();
-         try {
-           File zipIndexesFile = new File(indexDirectory, "index-recovery-coordinator.zip");
-           if (!zipIndexesFile.getParentFile().exists()) {
-              zipIndexesFile.getParentFile().mkdirs();
-           }
-           // transfer file
-           InputStream in = indexRecovery.getIndexFolderInZip();
-           OutputStream out = new FileOutputStream(zipIndexesFile);
-           try {
-             DirectoryHelper.transfer(in, out);
-           } finally {
-             DirectoryHelper.safeClose(in);
-             DirectoryHelper.safeClose(out);
-           }
-
-           DirectoryHelper.uncompressDirectory(zipIndexesFile, indexDirectory);
-           if (!Files.delete(zipIndexesFile)) {
-             zipIndexesFile.deleteOnExit();
-           }
-         } finally {
-           long timeSpent = (System.currentTimeMillis() - start) / 1000;
-           LOG.info("End transfering data from coordinator, {} seconds", timeSpent);
-           if(handler.getContext().isEnableRemoteCalls()) {
-             //Switch index online
-             indexRecovery.setIndexOnline();
-           }
-         }
-
-         return true;
+         return new IndexCopyFromCoordinator(handler.getContext().getIndexRecovery(), handler.getContext().getRPCService(),
+            handler.getContext().isEnableRemoteCalls(), indexDirectory, indexNames.getFileName()).copy();
       }
       catch (RepositoryException e)
       {
